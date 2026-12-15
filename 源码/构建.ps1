@@ -47,8 +47,8 @@ if(!(Test-Path -LiteralPath $icon)){
        foreach($b in $blocks){$bw.Write([byte[]]$b.Data)}
     }finally{$bw.Dispose()}
 }
-$flags=@('/nologo','/optimize+','/platform:x64','/codepage:65001',"/win32icon:$icon","/resource:$PSScriptRoot\Theme.xaml,Theme.xaml",'/r:System.Web.Extensions.dll','/r:Microsoft.CSharp.dll','/r:System.Security.dll','/r:System.Drawing.dll','/r:System.Windows.Forms.dll','/r:System.Xaml.dll',"/r:$fw\WPF\WindowsBase.dll","/r:$fw\WPF\PresentationCore.dll","/r:$fw\WPF\PresentationFramework.dll")
-$files=@("$PSScriptRoot\Core.cs","$PSScriptRoot\Desktop.cs")
+$flags=@('/nologo','/optimize+','/platform:x64','/codepage:65001',"/win32icon:$icon","/resource:$PSScriptRoot\Theme.xaml,Theme.xaml",'/r:System.Web.Extensions.dll','/r:Microsoft.CSharp.dll','/r:System.Security.dll','/r:System.ServiceProcess.dll','/r:System.Drawing.dll','/r:System.Windows.Forms.dll','/r:System.Xaml.dll',"/r:$fw\WPF\WindowsBase.dll","/r:$fw\WPF\PresentationCore.dll","/r:$fw\WPF\PresentationFramework.dll")
+$files=@("$PSScriptRoot\Core.cs","$PSScriptRoot\Desktop.cs","$PSScriptRoot\Queue.cs")
 if($TestBuild){
     $out=Join-Path $PSScriptRoot 'QueueTests.exe'
     $flags+=@('/target:exe','/main:Morning.Tests')

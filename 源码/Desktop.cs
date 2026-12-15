@@ -19,8 +19,8 @@ using System.Runtime.InteropServices;
 using Forms=System.Windows.Forms;
 [assembly:System.Reflection.AssemblyTitle("开机自启管理")]
 [assembly:System.Reflection.AssemblyProduct("开机自启管理")]
-[assembly:System.Reflection.AssemblyFileVersion("1.0.0.0")]
-[assembly:System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly:System.Reflection.AssemblyFileVersion("2.0.0.0")]
+[assembly:System.Reflection.AssemblyVersion("2.0.0.0")]
 
 namespace Morning {
  public class Desk:Window {
@@ -114,14 +114,14 @@ namespace Morning {
  public class Edit:Desk {
     public Entry Item;
     public bool DeleteItem;
-    public Edit(Window owner,Entry source,bool fresh,bool first,Action<Entry> validate){
+    public Edit(Window owner,Entry source,bool fresh,List<Batch> batches,Action<Entry> validate){
         Owner=owner;WindowStartupLocation=WindowStartupLocation.CenterOwner;ShowInTaskbar=false;
         Item=source.Clone();var e=Item;
         Title=fresh?"添加应用":"编辑应用  ·  "+e.Name;Width=622;Height=Math.Min(805,SystemParameters.WorkArea.Height-36);MinWidth=520;MinHeight=450;
         var name=Input(e.Name);var file=Input(e.File);var args=Input(e.Args);var dir=Input(e.Dir);
         var delay=Input(e.Delay.ToString());var wait=Input(e.Wait);var timeout=Input(e.Timeout.ToString());var retry=Input(e.Retry.ToString());
         var mode=new ComboBox{ItemsSource=new[]{"正常显示","最小化","隐藏"},SelectedIndex=e.Mode};
-        var group=new ComboBox{ItemsSource=new[]{"独立开始一组","与上一项并行"},SelectedIndex=e.Join&&!first?1:0,IsEnabled=!first};
+        var group=new ComboBox{ItemsSource=batches.Select((b,i)=>(i+1)+" "+b.Name).ToArray(),SelectedIndex=Math.Max(0,batches.FindIndex(b=>b.Id==e.BatchId))};
         var fail=new ComboBox{ItemsSource=new[]{"超时跳过此项","超时仍然启动"},SelectedIndex=e.Continue?1:0};
         var browse=Btn("浏览",()=>{
             var dlg=new Microsoft.Win32.OpenFileDialog{Filter="Windows 应用程序|*.exe"};
@@ -141,7 +141,7 @@ namespace Morning {
         var save=Btn("确定",()=>{
            try{
              e.Name=name.Text.Trim();e.File=file.Text.Trim().Trim('"');e.Dir=dir.Text.Trim().Trim('"');e.Args=args.Text.Trim();
-             e.Join=group.SelectedIndex==1;e.Mode=mode.SelectedIndex;e.Delay=Num(delay,"延迟",0,3600);
+             e.BatchId=batches[group.SelectedIndex].Id;e.Mode=mode.SelectedIndex;e.Delay=Num(delay,"延迟",0,3600);
              e.Timeout=Num(timeout,"超时",1,3600);e.Retry=Num(retry,"重试次数",0,3);e.Wait=wait.Text.Trim();e.Continue=fail.SelectedIndex==1;
              if(!File.Exists(e.File)||(!String.IsNullOrEmpty(e.Dir)&&!Directory.Exists(e.Dir)))throw new Exception("请检查应用和工作目录是否存在。");
              validate(e);DialogResult=true;
@@ -154,7 +154,7 @@ namespace Morning {
     }
  }
 
- public class MainDesk:Desk {
+ public partial class MainDesk:Desk {
     internal Plan plan,applied;
     internal List<Source> sources=new List<Source>(), extras=new List<Source>();
     string warning="",extraWarning="",query="",mode="全部来源";
@@ -171,14 +171,17 @@ namespace Morning {
     ScrollViewer queueList;
     string firstView;
     Button help;
-    string[] panels={"启动队列","系统自启项","启动记录","备份与恢复","运行设置"};
+    string[] panels={"启动队列","应用与自启项","启动记录","备份与恢复","运行设置"};
     string[] symbols={"\uE8FD","\uE770","\uE81C","\uE777","\uE713"};
     const string Rail="#15263B";
     public MainDesk(bool sample=true){
         Title="开机自启管理";Width=Math.Min(1150,SystemParameters.WorkArea.Width-38);Height=Math.Min(756,SystemParameters.WorkArea.Height-42);
         MinWidth=950;MinHeight=565;
         Store.Recover();applied=Store.Load();plan=Store.Decode<Plan>(Store.Json(applied));RefreshCore();
-        if(sample&&!File.Exists(Store.Config))Seed();
+        if(sample&&File.Exists(Store.DraftFile)){
+            try{plan=Store.Import(Store.DraftFile);}catch(Exception ex){Warn("草稿未载入，请检查 JSON。"+ex.Message);}
+        }else if(sample&&!File.Exists(Store.Config))Seed();
+        if(plan.WorkspaceFile==""&&!File.Exists(Store.Config)&&!File.Exists(Store.DraftFile))plan.WorkspaceFile=DefaultWorkspace();
         firstView=Store.Json(plan);
         rail=V();page=new Border{Padding=M(28,26,28,18)};
         var mark=new Image{Source=Icon,Width=40,Height=40};
@@ -186,44 +189,31 @@ namespace Morning {
         var local=V(T("管理状态",11.5,"#96ACC3"),Gap(ColStatus(),0,7,0,12));
         help=Nav("使用说明","\uE897",5);
         var left=Box(Fill(V(brand,Gap(T("控 制 台",11,"#839EB8",true),25,0,0,12),rail),new Border(),
-           Gap(V(Gap(local,14,0,0,7),help,Gap(T("版本  1.0   ·   本地运行",11,"#8CA4BC"),14,9)),12,6,12,16)),Rail,0,0);
+           Gap(V(Gap(local,14,0,0,7),help,Gap(T("版本  2.0   ·   本地运行",11,"#8CA4BC"),14,9)),12,6,12,16)),Rail,0,0);
         notice=T("",12.5,Sub);
-        discard=Btn("撤销更改",Reset);apply=Btn("保存并应用",Apply,true,"\uE74E");
-        var footer=Box(Gap(Cols("* a",notice,H(discard,Gap(apply,10))),28,15,28,15),"White",0,0,Line);
+        discard=Btn("撤销更改",Reset);apply=Btn("应用到系统",Apply,true,"\uE74E");
+        var footer=Box(Gap(Cols("* a",notice,H(discard,Gap(Btn("保存草稿",()=>StoreDraft(false),false,"\uE74E"),9),Gap(apply,9))),28,15,28,15),"White",0,0,Line);
         root=Cols("192 *",left,Fill(new Border(),page,footer));Content=root;
-        Go(0);
+        Go(0);LoadExtra();
         Closing+=(s,e)=>{if(Dirty()&&firstView!=Store.Json(plan)&&!Ask("尚有未应用的调整。关闭后将丢弃这些更改。","丢弃草稿并退出？"))e.Cancel=true;};
         Closed+=(s,e)=>{if(tray!=null){tray.Visible=false;tray.Dispose();}};
         PreviewKeyDown+=(s,e)=>{
-            if(e.Key==Key.S && Keyboard.Modifiers==ModifierKeys.Control){Apply();e.Handled=true;}
+            if(e.Key==Key.S && Keyboard.Modifiers==ModifierKeys.Control){StoreDraft(false);e.Handled=true;}
             if(e.Key==Key.F5){RefreshAll();e.Handled=true;}
         };
     }
     TextBlock hookText;
     TextBlock ColStatus(){hookText=T("",13,"#ACE6DB",true);return hookText;}
-    void Seed(){
-        string monitor=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),@"TokenMonitor\Token Monitor\Token Monitor.exe");
-        if(File.Exists(monitor)&&!sources.Any(x=>Inventory.Same(x.File,monitor)))
-            plan.Items.Add(new Entry{Name="Token Monitor",File=monitor});
-        foreach(string key in new[]{"QQNT","Weixin"}){
-            var src=sources.FirstOrDefault(s=>s.Can&&s.On&&s.Kind=="Run"&&s.Key==key);
-            if(src==null)continue;
-            var e=FromSource(src);e.Join=key=="Weixin"&&plan.Items.Any(x=>x.Name=="QQ");e.Delay=2;
-            if((key=="QQNT"&&e.Args=="/background")||(key=="Weixin"&&e.Args=="-autorun"))e.Args="";
-            plan.Items.Add(e);
-        }
-    }
-    Entry FromSource(Source s){return new Entry{Name=s.Title,File=s.File,Args=s.Args,Dir=s.Dir,Original=s.ToOrigin(),Enabled=s.On};}
     void RefreshCore(){sources=Inventory.Read(out warning);}
     bool Dirty(){return Store.Json(plan)!=Store.Json(applied);}
     void State(string msg=null){
-        bool dirty=Dirty(),hook=Store.Hook(),need=applied.Items.Any(e=>e.Enabled);
-        bool conflict=applied.Items.Any(e=>e.Original!=null&&Store.OriginalStatus(e,sources)!="");
+        bool dirty=Dirty(),hook=Store.Hook(),need=applied.RestoreWorkspace||applied.Items.Any(e=>e.Enabled);
+        bool conflict=applied.Items.Any(e=>e.Original!=null&&Store.OriginalStatus(e,All())!="");
         hookText.Text=conflict?"●  原入口有变化":hook?"●  登录调度已开启":need?"●  登录入口未启用":"○  登录调度未开启";
         bool initial=!File.Exists(Store.Config)&&dirty;
-        notice.Text=msg??(initial?(firstView==Store.Json(plan)?"当前为建议草稿，尚未更改系统自启":"草稿尚未应用，系统自启保持原样"):dirty?"有未应用的更改，当前系统设置保持原样":conflict?"发现原入口变更，请检查系统自启项":hook?"配置已应用，下次登录按队列执行":"未启用登录调度");
+        notice.Text=msg??(initial?(firstView==Store.Json(plan)&&File.Exists(Store.DraftFile)?"已保存草稿，未应用":"草稿尚未应用，系统自启保持原样"):dirty?"有未应用的更改，当前系统设置保持原样":conflict?"发现原入口变更，请检查系统自启项":hook?"配置已应用，下次登录按队列执行":"未启用登录调度");
         notice.ToolTip=notice.Text;notice.Foreground=C(dirty?"#96641C":Sub);
-        apply.IsEnabled=dirty||conflict||need!=hook;discard.IsEnabled=dirty;discard.Content=initial?"清空草稿":"撤销更改";
+        apply.IsEnabled=dirty||conflict||need!=hook;discard.IsEnabled=dirty;discard.Content="载入已应用";
     }
     Button Nav(string title,string symbol,int n){
         bool active=n==tab;string fg=active?"#C1FAEF":"#C6D2E1";
@@ -241,7 +231,7 @@ namespace Morning {
         if(id==0&&offset>0)queueList.ScrollToVerticalOffset(offset);
         State();
     }
-    void RefreshAll(){RefreshCore();loaded=false;Go(tab);}
+    void RefreshAll(){RefreshCore();loaded=false;selected.Clear();Go(tab);LoadExtra();}
     FrameworkElement Head(string title,string subtitle,params UIElement[] buttons){
         return Gap(Cols("* a",V(T(title,25,Ink,true),Gap(T(subtitle,12.5,Sub),0,7)),H(buttons)),0,0,0,22);
     }
@@ -259,94 +249,6 @@ namespace Morning {
         tray.Visible=true;Hide();
     }
     public void BringBack(){Show();WindowState=WindowState.Normal;Activate();if(tray!=null)tray.Visible=false;}
-    FrameworkElement Flow(){
-        var flow=H();int n=0;
-        flow.Children.Add(H(Gap(Glyph("\uE7F4",16,Teal),0,0,7),T("登录",13,Teal,true)));
-        foreach(var group in plan.Groups()){
-            n++;var on=group.Where(e=>e.Enabled).ToList();if(on.Count==0)continue;
-            flow.Children.Add(Gap(Glyph("\uE72A",16,"#85ADA9"),14,0,14));
-            var apps=H();
-            foreach(var item in on){
-                var block=H(Logo(item.File,18),Gap(T(item.Name,12,Ink,true),6));
-                block.ToolTip=item.Name+"  ·  组内延迟 "+item.Delay+" 秒";
-                apps.Children.Add(Gap(block,0,0,10));
-            }
-            string timing=on.Any(x=>x.Delay!=on[0].Delay)?"分别延迟":on[0].Delay==0?"立即":"延迟 "+on[0].Delay+" 秒";
-            var header=T("第 "+n+" 组  ·  "+(on.Count>1?"并行  ·  ":"")+timing,11.5,Teal,true);
-            var s=V(header,Gap(apps,0,6));flow.Children.Add(s);
-        }
-        if(!plan.Items.Any(x=>x.Enabled))flow.Children.Add(Gap(T("暂无启用项",13,Sub),14));
-        var view=new ScrollViewer{Content=flow,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,VerticalScrollBarVisibility=DisabledScroll};
-        return Gap(Box(view,"#E6F5F2",17,10,"#D1EAE5"),0,0,0,19);
-    }
-    const ScrollBarVisibility DisabledScroll=ScrollBarVisibility.Disabled;
-    const string queueCols="44 * 78 72 90 65 105";
-    FrameworkElement QueuePage(){
-        int count=plan.Items.Count,active=plan.Items.Count(e=>e.Enabled);
-        var head=Head("启动队列","共 "+count+" 个应用   /   已启用 "+active+" 个   /   "+plan.Groups().Count+" 个分组",
-          Gap(Btn("模拟启动",Simulate,false,"\uE768"),0,0,10),Btn("添加应用",()=>AddFile(null),true,"\uE710"));
-        var table=V();var header=Cols(queueCols,T("序号",12,Sub),T("应用名称",12,Sub),T("分组",12,Sub),T("延迟",12,Sub),T("窗口方式",12,Sub),T("自启",12,Sub),T("操作",12,Sub));
-        header.Margin=M(17,13,17,13);
-        int i=0,g=0;
-        foreach(var group in plan.Groups()){
-            g++;
-            foreach(var e in group){
-                int index=i++;var pos=index;
-                var order=H(Gap(Glyph("\uE700",11,Soft),0,0,5),T((pos+1).ToString(),12,Sub,true));
-                order.Cursor=Cursors.SizeAll;order.ToolTip="按住并拖动调整顺序";
-                var hint=e.Original==null?"手动添加":e.Original.Kind=="Run"?"用户注册表":"启动文件夹";
-                if(e.Wait!="")hint="等待 "+e.Wait;
-                if(e.Network)hint+=" · 等待网络";
-                if(e.Admin)hint+=" · 管理员";
-                bool missing=!File.Exists(e.File);
-                var appliedItem=applied.Items.FirstOrDefault(x=>x.Id==e.Id);
-                var bad=appliedItem==null?"":Store.OriginalStatus(appliedItem,sources);
-                if(bad!="")hint=bad;
-                var title=Cols("42 *",Logo(e.File),V(Gap(T(e.Name,14,Ink,true),0,0,0,3),T(missing?"文件缺失":hint,11.5,missing||bad!=""?Red:Soft)));
-                title.VerticalAlignment=VerticalAlignment.Center;title.ToolTip=e.File;
-                var sw=Switch(e.Enabled,"切换 "+e.Name+" 登录自启",value=>{e.Enabled=value;Go(0);});
-                var up=Small("\uE74A","上移",()=>Move(pos,pos-1));up.IsEnabled=pos>0;
-                var dn=Small("\uE74B","下移",()=>Move(pos,pos+1));dn.IsEnabled=pos<count-1;
-                var edit=Small("\uE70F","编辑或移出",()=>EditOne(e,false));
-                var opts=H(up,dn,Gap(edit,7));
-                var cells=Cols(queueCols,order,title,Pill("第 "+g+" 组",e.Enabled),T(e.Delay==0?"立即":e.Delay+" 秒",13,Sub),T(Mode(e.Mode),13,Sub),sw,opts);
-                cells.Margin=M(16,0,16,0);cells.Height=73;
-                var row=Box(cells,"White",0,0,Line);row.BorderThickness=M(0,1,0,0);row.AllowDrop=true;
-                row.MouseEnter+=(s,a)=>row.Background=C("#F8FBFD");row.MouseLeave+=(s,a)=>row.Background=Brushes.White;
-                row.MouseLeftButtonDown+=(s,a)=>{
-                    if(a.ClickCount==2){dragging=null;EditOne(e,false);a.Handled=true;return;}
-                    down=a.GetPosition(row);dragging=e;
-                };
-                row.PreviewMouseLeftButtonUp+=(s,a)=>dragging=null;
-                row.MouseMove+=(s,a)=>{
-                    if(a.LeftButton!=MouseButtonState.Pressed){dragging=null;return;}
-                    if(dragging!=e||Math.Abs(a.GetPosition(row).Y-down.Y)<4)return;
-                    dragging=null;DragDrop.DoDragDrop(row,new DataObject("Morning.Item",e.Id),DragDropEffects.Move);
-                };
-                row.DragOver+=(s,a)=>{if(a.Data.GetDataPresent("Morning.Item")){row.Background=C("#DDF5EF");a.Effects=DragDropEffects.Move;a.Handled=true;}};
-                row.DragLeave+=(s,a)=>row.Background=Brushes.White;
-                row.Drop+=(s,a)=>{row.Background=Brushes.White;if(a.Data.GetDataPresent("Morning.Item")){string id=(string)a.Data.GetData("Morning.Item");Move(plan.Items.FindIndex(x=>x.Id==id),pos);a.Handled=true;}};
-                table.Children.Add(row);
-            }
-        }
-        queueList=Scroll(table);FrameworkElement body=Box(Fill(header,queueList),"White",0,10,Line);
-        if(count==0)body=Blank("添加第一个应用","拖入应用或快捷方式，也可从「系统自启项」选择。");
-        var tip=Gap(Cols("* a",H(Gap(Glyph("\uE946",14,Soft),0,0,7),T("拖动行调整顺序，双击编辑分组。相同组并行，组间依次启动。",12,Sub)),Btn("从系统选择",()=>Go(1))),0,13);
-        var grid=Fill(V(head,Flow()),body,tip);grid.AllowDrop=true;
-        grid.Drop+=(s,a)=>{if(a.Data.GetDataPresent(DataFormats.FileDrop)){foreach(string f in (string[])a.Data.GetData(DataFormats.FileDrop))AddFile(f);}};
-        return grid;
-    }
-    internal void Move(int a,int b){plan.Move(a,b);Go(0);}
-
-    void EditOne(Entry item,bool fresh){
-        var edit=new Edit(this,item,fresh,fresh?plan.Items.Count==0:plan.Items.IndexOf(item)==0,x=>{
-            var copy=new Plan{Items=new List<Entry>(plan.Items)};
-            if(fresh)copy.Items.Add(x);else copy.Items[copy.Items.IndexOf(item)]=x;copy.Check();
-        });
-        if(edit.ShowDialog()!=true)return;
-        if(edit.DeleteItem)plan.Remove(item);else if(fresh)plan.Items.Add(edit.Item);else plan.Items[plan.Items.IndexOf(item)]=edit.Item;
-        Go(0);
-    }
     void AddFile(string f){
         if(f==null){
             var dialog=new Microsoft.Win32.OpenFileDialog{Filter="应用与快捷方式|*.exe;*.lnk",DereferenceLinks=false};
@@ -362,70 +264,28 @@ namespace Morning {
         if(!Inventory.LocalExe(item.File)||!File.Exists(item.File)){Warn("请选择本机的 EXE，或指向它的快捷方式。");return;}
         var known=plan.Items.Find(e=>Inventory.Same(e.File,item.File));
         if(known!=null){EditOne(known,false);return;}
-        var origin=sources.Find(s=>Inventory.Same(s.File,item.File)&&s.Can);
-        if(origin!=null){JoinSource(origin);return;}
+        var origin=All().Find(s=>s.Real&&Inventory.Same(s.File,item.File)&&s.Can);
+        if(origin!=null){EditOne(FromSource(origin),true);return;}
         EditOne(item,true);
-    }
-    void JoinSource(Source s){
-        var e=FromSource(s);
-        var same=applied.Items.Find(x=>x.Original!=null&&x.Original.Id==s.Id);
-        if(same!=null)e=same.Clone();
-        EditOne(e,true);
-    }
-    void LoadExtra(){
-        if(scanning||loaded)return;scanning=true;
-        Task.Run(()=>{
-            string err;var found=Inventory.Extra(out err);
-            Dispatcher.BeginInvoke(new Action(()=>{extras=found;extraWarning=err;loaded=true;scanning=false;if(tab==1)DrawSources();}));
-        });
-    }
-    StackPanel srcRows;
-    TextBlock srcCount;
-    FrameworkElement SourcePage(){
-        var head=Head("系统自启项","从现有入口选择应用。计划任务及全局项目仅供查看。",
-         Gap(Btn("Windows 启动设置",()=>Process.Start(new ProcessStartInfo("ms-settings:startupapps"){UseShellExecute=true})),0,0,8),Btn("刷新",RefreshAll,false,"\uE72C"));
-        var search=Input(query);search.ToolTip="搜索名称或软件路径";
-        var sel=new ComboBox{ItemsSource=new[]{"全部来源","可加入队列","已启用","已禁用","用户注册表","系统注册表","启动文件夹","计划任务","应用包"},SelectedItem=mode};
-        srcRows=V();srcCount=T("",12,Sub);
-        search.TextChanged+=(s,a)=>{query=search.Text;DrawSources();};sel.SelectionChanged+=(s,a)=>{mode=sel.SelectedItem.ToString();DrawSources();};
-        var filter=Cols("a * 170",Gap(H(Gap(Glyph("\uE721",15,Soft),0,0,7),T("搜索",13,Sub)),0,0,10),search,Gap(sel,10));
-        DrawSources();LoadExtra();
-        return Fill(V(head,Gap(filter,0,0,0,12),Gap(srcCount,0,0,0,11)),Box(Scroll(srcRows),"White",0,10,Line));
-    }
-    void DrawSources(){
-        srcRows.Children.Clear();
-        var list=sources.Concat(extras).Where(x=>(x.Key+" "+x.Title+" "+x.File).IndexOf(query,StringComparison.OrdinalIgnoreCase)>=0&&
-           (mode=="全部来源"||mode==x.Type||(mode=="启动文件夹"&&x.Type.Contains("启动文件夹"))||mode=="可加入队列"&&x.Can||mode=="已启用"&&x.On||mode=="已禁用"&&!x.On)).OrderByDescending(x=>x.Can).ThenByDescending(x=>x.On).ThenBy(x=>x.Title).ToList();
-        var errors=String.Join("、",new[]{warning,extraWarning}.Where(x=>x!=""));
-        srcCount.Text="找到 "+list.Count+" 个入口"+(!loaded?"  ·  正在读取任务与应用包…":"")+(errors!=""?"  ·  未能读取 "+errors:"")+"  ·  不含 Microsoft 任务目录与服务";
-        foreach(var s in list){
-            var e=plan.Items.Find(x=>(x.Original!=null&&x.Original.Id==s.Id)||Inventory.Same(x.File,s.File));
-            bool managed=applied.Items.Any(x=>x.Original!=null&&x.Original.Id==s.Id);
-            var name=T(s.Title,13.5,Ink,true);name.ToolTip=s.Key;
-            var path=T(s.File!=""?s.File:s.Info,11.5,Soft);path.ToolTip=s.File;
-            var action=e!=null?Btn("编辑队列项",()=>EditOne(e,false)):Btn("加入队列",()=>JoinSource(s));
-            if(e==null&&!s.Can){action.IsEnabled=false;action.Content="只读";action.ToolTip=s.Info;}
-            var cells=Cols("42 * 110 90 102",Logo(s.File,27),V(name,Gap(path,0,3)),T(s.Type,12,Sub),Pill(managed&&s.On?"重复入口":managed?"已接管":s.On?"已启用":"已禁用",s.On&&!managed),action);
-            var row=Box(Gap(cells,15,12,15,12),"White",0,0,Line);row.BorderThickness=M(0,0,0,1);srcRows.Children.Add(row);
-        }
-        if(list.Count==0)srcRows.Children.Add(Blank("没有匹配项","尝试其他搜索条件。"));
     }
     void Simulate(){
         try{
             RefreshCore();plan.Check();var report=new StringBuilder();int n=0;
-            if(!plan.Items.Any(x=>x.Enabled)){Warn("没有已启用的应用。");return;}
+            if(!plan.Items.Any(x=>x.Enabled)&&!plan.RestoreWorkspace){Warn("没有已启用的应用。");return;}
             foreach(var group in plan.Groups()){
                 n++;if(!group.Any(x=>x.Enabled))continue;
-                report.AppendLine("第 "+n+" 组   /   "+(group.Count(x=>x.Enabled)>1?"同组并行":"单独启动"));
+                report.AppendLine(plan.Batches[n-1].Name+"   /   等待 "+plan.Batches[n-1].Seconds+" 秒   /   "+group.Count(x=>x.Enabled)+" 项");
                 foreach(var e in group.Where(x=>x.Enabled)){
+                    if(e.Observe!=""){report.AppendLine(e.Name+" · 原生依赖 · "+(Inventory.Ready(e)?"已满足":"未就绪"));continue;}
                     string status=e.Skip&&Inventory.Running(e.File)?"检测到已运行，届时跳过":"路径可用";
                     if(!File.Exists(e.File)||(e.Dir!=""&&!Directory.Exists(e.Dir)))status="文件或目录缺失";
-                    if(sources.Concat(extras).Any(x=>x.On&&Inventory.Same(x.File,e.File)&&(e.Original==null||e.Original.Id!=x.Id)))status="存在其他自启入口";
+                    if(sources.Concat(extras).Any(x=>x.Real&&x.On&&Inventory.Same(x.File,e.File)&&(e.Original==null||e.Original.Id!=x.Id)))status="存在其他自启入口";
                     report.AppendLine("   "+e.Name+"   +"+e.Delay+" 秒   "+Mode(e.Mode)+"   ·   "+status);
                     if(e.Wait!=""||e.Network)report.AppendLine("   等待 "+e.Wait+(e.Network?" 网络":"")+"，超时 "+e.Timeout+" 秒");
                 }
                 report.AppendLine();
             }
+            if(plan.RestoreWorkspace)report.AppendLine("最后唤起工作区管理，仅摆放已打开的窗口。");
             Viewer("模拟启动","按当前桌面状态检查，不启动应用，不写入系统。",report.ToString(),null);
         }catch(Exception e){Warn(e.Message);}
     }
@@ -449,24 +309,28 @@ namespace Morning {
             RefreshCore();
             string issues;var tasks=Inventory.Extra(out issues);
             var j=Store.Prepare(applied,plan,sources.Concat(tasks).ToList());
+            if(j.Changes.Any(c=>Inventory.Global(c.Kind))&&!Inventory.Elevated())throw new Exception("方案含全机启动开关。请先保存草稿，退出后以管理员身份启动本程序，再应用。");
             var message=new StringBuilder();
             int n=0;
             foreach(var group in plan.Groups()){
                 n++;
+                message.AppendLine("◆ "+plan.Batches[n-1].Name+" · 整组延迟 "+plan.Batches[n-1].Seconds+" 秒");
                 foreach(var item in group){
+                    if(item.Observe!=""){message.AppendLine("    "+item.Name+(item.Enabled?" · 只检查就绪":" · 忽略"));continue;}
                     message.AppendLine((item.Enabled?"第 "+n+" 组":"已停用")+"    "+item.Name+(item.Enabled?"   +"+item.Delay+" 秒   "+Mode(item.Mode)+(item.Admin?"   管理员":""):""));
                     if(item.Enabled){
                        message.AppendLine("    "+item.File);
-                       var src=sources.Find(x=>item.Original!=null&&x.Id==item.Original.Id);
+                       var src=sources.Concat(tasks).ToList().Find(x=>item.Original!=null&&x.Id==item.Original.Id);
                        if(src!=null&&src.Args!=item.Args)message.AppendLine("    启动参数已调整"+(item.Args==""?"，将按普通方式打开":"，请在编辑页核实"));
                     }
                 }
             }
-            if(plan.Items.Count==0)message.AppendLine("清空队列，停止本应用的登录调度。");
+            if(plan.RestoreWorkspace)message.AppendLine("结束后仅摆放已打开的窗口 · "+plan.WorkspaceFile);
+            if(plan.Items.Count==0&&!plan.RestoreWorkspace)message.AppendLine("清空队列，停止本应用的登录调度。");
             message.AppendLine("\n本次系统变更");
             if(j.Changes.Count==0)message.AppendLine("仅更新本地方案，不修改系统入口。");
             foreach(var c in j.Changes){
-                message.AppendLine("• "+(c.Kind=="Manager"?(c.Next==""?"移除":"添加")+"当前用户的登录调度入口":(Inventory.Enabled(c.Next)?"恢复":"停用")+"原入口  "+c.Key));
+                message.AppendLine("• "+(c.Kind=="Manager"?(c.Next==""?"移除":"添加")+"当前用户的登录调度入口":(Inventory.Enabled(c.Next)?"恢复":"停用")+(Inventory.Global(c.Kind)?"全机原入口  ":"原入口  ")+c.Key));
             }
             foreach(var past in applied.Items.Where(x=>x.Original!=null&&!plan.Items.Any(y=>y.Original!=null&&y.Original.Id==x.Original.Id))){
                 if(!j.Changes.Any(c=>c.Kind==past.Original.Kind&&c.Key==past.Original.Key))message.AppendLine("• "+past.Name+" 移出队列，原入口已变化或原本停用，保持现状。");
@@ -474,7 +338,8 @@ namespace Morning {
             if(issues!=""||warning!="")message.AppendLine("扫描受限，未能完全核对 "+warning+" "+issues);
             message.AppendLine("\n原入口保留命令和快捷方式。移出队列并保存可恢复未被更改的原开关。仅关闭队列开关会让该应用保持停用。");
             if(!Viewer("确认应用启动方案","先备份当前方案，再写入设置。当前运行中的程序不会被关闭或重启。",message.ToString(),"确认应用"))return;
-            Store.Commit(j);applied=Store.Load();plan=Store.Decode<Plan>(Store.Json(applied));
+            Store.Commit(j);applied=Store.Load();plan=Store.Decode<Plan>(Store.Json(applied));firstView=Store.Json(plan);
+            if(File.Exists(Store.DraftFile))Store.Export(plan,Store.DraftFile);
             Store.Log("自启管理","已保存方案 · 启用 "+plan.Items.Count(x=>x.Enabled)+" 项");RefreshAll();State("保存成功，已备份上一版。新设置在下次登录生效。");
         }catch(Exception ex){Warn("未能应用方案。\n\n"+ex.Message);}
     }
@@ -508,10 +373,14 @@ namespace Morning {
         limit.SelectionChanged+=(s,e)=>{if(limit.SelectedItem!=null){plan.Limit=(int)limit.SelectedItem;State();}};
         var cooldown=new ComboBox{ItemsSource=new int[]{5,10,15,20,30,45,60,90,120,180,300},SelectedItem=plan.MaxWait,Width=115,HorizontalAlignment=HorizontalAlignment.Left};
         cooldown.SelectionChanged+=(s,e)=>{if(cooldown.SelectedItem!=null){plan.MaxWait=(int)cooldown.SelectedItem;State();}};
-        var body=V(T("调度策略",17,Ink,true),Gap(Cols("* a",T("同时发起的启动请求上限"),limit),0,20,0,8),
+        var delay=new ComboBox{ItemsSource=Enumerable.Range(0,181).ToArray(),SelectedItem=plan.WorkspaceWait};
+        delay.SelectionChanged+=(s,e)=>{if(delay.SelectedItem!=null){plan.WorkspaceWait=(int)delay.SelectedItem;State();}};
+        var file=Input(plan.WorkspaceFile);file.TextChanged+=(s,e)=>{plan.WorkspaceFile=file.Text.Trim().Trim('"');State();};
+        var body=V(T("桌面联动",17,Ink,true),CheckLine("登录队列完成后恢复桌面","按显示器调用已保存的方案，只摆放已打开的窗口。",plan.RestoreWorkspace,on=>{plan.RestoreWorkspace=on;if(on&&file.Text=="")file.Text=DefaultWorkspace();State();}),
+            Field("工作区管理程序",file),Gap(Cols("* 110",T("队列结束后额外等待（秒）"),delay),0,14,0,20),T("调度策略",17,Ink,true),Gap(Cols("* a",T("同时发起的启动请求上限"),limit),0,20,0,8),
             CheckLine("高负载时延后下一组","CPU 使用率高于约 85% 或内存使用率超过 90% 时短暂等待，不影响首组。",plan.LightLoad,b=>{plan.LightLoad=b;State();}),
             Gap(Cols("* a",T("最长等待时间（秒）"),cooldown),0,9,0,22),
-            T("应用与数据",17,Ink,true),Gap(Wrap("登录时在后台执行，队列处理结束后退出。管理窗口也可手动收进托盘。方案与备份使用当前 Windows 用户加密，日志不记录启动参数。"),0,10,0,14),
+            T("应用与数据",17,Ink,true),Gap(Wrap("登录时在后台执行，队列处理结束后退出。管理窗口也可手动收进托盘。已应用方案与备份由 Windows 用户加密，导出的草稿是本地明文，日志不记录启动参数。"),0,10,0,14),
             H(Btn("打开应用目录",()=>Reveal(Store.Root)),Gap(Btn("收进托盘",MinTray),10),Gap(Btn("使用说明",()=>Go(5)),10)));
         return Fill(Head("运行设置","这里的调整会随启动队列一起保存。"),Box(Scroll(body),"White",22,10,Line));
     }
@@ -523,7 +392,7 @@ namespace Morning {
             string a=line.Trim().Replace("\u0060","");if(a==""||a.StartsWith("# "))continue;
             rows.Children.Add(a.StartsWith("## ")?Gap(T(a.Substring(3),16,Ink,true),0,15,0,6):Gap(Wrap(a,13,Sub),0,3));
         }
-        return Fill(Head("使用说明","开机自启管理  1.0",Btn("返回启动队列",()=>Go(0))),Box(Scroll(rows),"White",20,10,Line));
+        return Fill(Head("使用说明","开机自启管理  2.0",Btn("返回启动队列",()=>Go(0))),Box(Scroll(rows),"White",20,10,Line));
     }
  }
  public static class Program {
@@ -538,7 +407,7 @@ namespace Morning {
                     if(File.Exists(Store.JournalPath)||!Store.Hook()||!File.Exists(Store.Config))return 1;
                     var plan=Store.Load();string warning;
                     var found=Inventory.Read(out warning);
-                    string extras;found.AddRange(Inventory.Extra(out extras));
+                    string extras;found.AddRange(Inventory.Extra(out extras,false));
                     if(warning!=""||extras!="")Store.Log("登录调度","部分入口读取受限 · "+warning+" "+extras);
                     var worker=new Runner{Sources=found};
                     Store.Log("登录调度","开始 · "+plan.Items.Count(e=>e.Enabled)+" 项");
@@ -566,4 +435,3 @@ namespace Morning {
     }
  }
 }
-

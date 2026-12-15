@@ -47,8 +47,10 @@ namespace Morning {
         foreach(var file in paths)plan.Items.Add(new Entry{Name=file,File=Path.Combine(Environment.SystemDirectory,file)});
         plan.Items[2].Join=true;
         var cache=Store.Pack(plan);Assert(Store.Json(Store.Unpack(cache))==Store.Json(plan)&&!cache.Contains("notepad"),"protected plan round trip");
-        plan.Move(0,2);Assert(plan.Groups().Count==3&&plan.Groups()[1][1].Name==paths[0],"drag reorder retains parallel slots");
+        plan.Move(0,2);Assert(plan.Groups().Count==3&&plan.Groups()[2][0].Name==paths[0],"reorder entire groups");
         plan.Move(2,0);
+        var temp=plan.Items[0];plan.Shift(temp,1);Assert(plan.Groups()[1].Contains(temp),"item crosses group");plan.Place(temp,plan.Batches[0]);
+        Store.Export(plan,Store.DraftFile);Assert(Store.Json(Store.Import(Store.DraftFile))==Store.Json(plan)&&!Store.Hook(),"draft can be edited without applying");File.Delete(Store.DraftFile);
         var calls=new List<string>();var logs=new List<string>();var events=new List<string>();
         var runner=new Runner{Exists=x=>false,Report=(a,b)=>{lock(logs)logs.Add(b);},Launch=x=>{lock(calls)calls.Add(x.Name);return true;}};
         int entered=0;var together=new ManualResetEventSlim(false);
@@ -91,6 +93,9 @@ namespace Morning {
         string marker=Path.Combine(scratch,"started.ok");
         var launch=new Entry{File=exe,Args="--fixture",Dir=scratch,Name="test",Mode=2};
         var automated=new Plan{Items=new List<Entry>{launch}};
+        var sequence=new List<string>();var fake=new Runner{Restore=x=>sequence.Add("workspace"),Launch=e=>{sequence.Add("app");return true;},Exists=e=>false,Report=(a,b)=>{}};
+        automated.RestoreWorkspace=true;automated.WorkspaceFile=Path.Combine(scratch,"工作区管理.exe");automated.WorkspaceWait=0;
+        fake.Run(automated);Assert(sequence.SequenceEqual(new[]{"app","workspace"}),"workspace only after queue");automated.RestoreWorkspace=false;
         Store.Commit(Store.Prepare(Store.Load(),automated,new List<Source>()));
         Assert(Store.Hook()&&Program.Main(new[]{"--login"})==0,"login entry point with isolated plan and in-memory hook");
         for(int n=0;n<50&&!File.Exists(marker);n++)Thread.Sleep(100);
@@ -113,24 +118,29 @@ namespace Morning {
            var app=Program.NewApp();
            var ui=new MainDesk();
            Console.WriteLine("sources "+ui.sources.Count+" eligible "+ui.sources.Count(s=>s.Can)+" suggested "+ui.plan.Items.Count);
+           Console.WriteLine("first group "+String.Join(" ",ui.plan.Groups()[0].Select(x=>x.Name)));
+           Console.WriteLine("initial eligible tasks "+ui.extras.Count(s=>s.Kind=="Task"&&s.Can));
+           ui.plan.RestoreWorkspace=false;
+           try{var x=Store.Prepare(ui.applied,ui.plan,ui.sources.Concat(ui.extras).ToList());Console.WriteLine("Proposed entry count "+x.Changes.Count);}catch(Exception ex){throw new Exception("Preview failed "+ex.Message);}
            Render(ui,"queue",1130,710);
            ui.Go(1);Render(ui,"inventory",1100,682);
            for(int i=2;i<=5;i++){ui.Go(i);Render(ui,"tab"+i,998,607);}
            ui.Go(0);Render(ui,"compact",934,525);
            if(ui.plan.Items.Count>1){
-              string name=ui.plan.Items[1].Name;ui.Move(1,0);Assert(ui.plan.Items[0].Name==name,"editor updates queue order");
+              var item=ui.plan.Items[0];ui.plan.Shift(item,1);ui.Go(0);Assert(ui.plan.Groups()[1].Contains(item),"editor updates queue order");
               Render(ui,"reordered",1100,650);
               var sw=Find<CheckBox>((DependencyObject)ui.Content).First();
               bool on=ui.plan.Items[0].Enabled;
               sw.IsChecked=!on;sw.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
               Assert(ui.plan.Items[0].Enabled!=on,"switch edits draft");
-              var edit=new Edit(null,ui.plan.Items[0],false,true,x=>{});
+              var edit=new Edit(null,ui.plan.Items[0],false,ui.plan.Batches,x=>{});
               Render(edit,"edit",604,750);
            }
            Assert(!File.Exists(Store.Config),"opening and editing without apply does not change configuration");
            CheckEngine();
            string issues;var ext=Inventory.Extra(out issues);
-           Console.WriteLine("Additional entries "+ext.Count+" Tasks "+ext.Count(s=>s.Kind=="Task")+" WeChatFileMigration="+ext.Any(s=>s.Key=="WeChat File Migration")+" Problems="+issues);
+           Console.WriteLine(String.Join(", ",ext.GroupBy(s=>s.Type).Select(g=>g.Key+"="+g.Count())));
+           Console.WriteLine("Additional entries "+ext.Count+" Tasks "+ext.Count(s=>s.Kind=="Task")+" WeChatFileMigration="+ext.Any(s=>s.Key.EndsWith("WeChat File Migration"))+" Problems="+issues);
            Console.WriteLine("ALL PASS");return 0;
         }catch(Exception e){Console.WriteLine(e.ToString());return 1;}
     }
