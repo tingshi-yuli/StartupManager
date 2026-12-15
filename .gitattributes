@@ -1,0 +1,5 @@
+*.cs text eol=lf
+*.md text eol=lf
+*.ps1 text eol=lf
+*.xaml text eol=lf
+*.ico binary

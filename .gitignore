@@ -1,0 +1,13 @@
+# Default deny. Only project source, docs and checks are public.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/CHANGELOG.md
+!/使用说明.md
+!/源码/
+/源码/*
+!/源码/*.cs
+!/源码/*.xaml
+!/源码/构建.ps1
+!/源码/*.ico
