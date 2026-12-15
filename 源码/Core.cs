@@ -17,7 +17,7 @@ namespace Morning {
     public string Id=Guid.NewGuid().ToString("N"), Name="", File="", Args="", Dir="", Wait="";
     public bool Enabled=true, Join=false, Admin=false, Skip=true, Network=false, Continue=false;
     public int Delay, Mode, Retry, Timeout=30;
-    public string BatchId="",Observe="";
+    public string BatchId="",Observe="",Package="";
     public Origin Original;
     public List<Origin> Linked=new List<Origin>();
     public Entry Clone(){return (Entry)MemberwiseClone();}
@@ -29,8 +29,8 @@ namespace Morning {
  public class Source {
     public string Kind="", Key="", File="", Args="", Dir="", Fingerprint="", State="", Info="", Type="";
     public bool On, User, Can;
-    public string Label="";
-    public bool Real {get{return Kind!="Program"&&Kind!="Service"&&Kind!="Driver"&&Kind!="Other"&&Kind!="AppX";}}
+    public string Label="",Package="";
+    public bool Real {get{return Kind!="Program"&&Kind!="Child"&&Kind!="Service"&&Kind!="Driver"&&Kind!="Other"&&Kind!="AppX";}}
     public string Id { get {return Kind+"|"+Key;} }
     public string Title {get{return Label!=""?Label:Kind=="Task"?Path.GetFileName(Key):Key=="QQNT"?"QQ":Key=="Weixin"?"微信":(Kind=="StartupFolder"||Kind=="Common")?Path.GetFileNameWithoutExtension(Key):Key;}}
     public Origin ToOrigin(){
@@ -43,6 +43,7 @@ namespace Morning {
     public int Seconds;
  }
  public class Plan {
+    [ScriptIgnore] public string DiskRevision="";
     public int Version=2, Limit=4, MaxWait=30, WorkspaceWait=3;
     public string WorkspaceFile="";
     public bool LightLoad=false,RestoreWorkspace=false;
@@ -95,6 +96,7 @@ namespace Morning {
           if(e.Observe!=""){
               if(e.Original!=null||!seen.Add("check:"+e.Observe))throw new Exception("重复或无效的依赖项。");continue;
           }
+          if(e.Package!=""){if(!Catalog.Valid(e.Package)||e.Original!=null||!seen.Add("pkg:"+e.Package))throw new Exception("无效或重复的商店应用。");continue;}
           if(!Inventory.LocalExe(e.File)||Inventory.Same(e.File,Store.Exe))throw new Exception(e.Name+" 需要指定本机应用的 .exe 路径。");
           if(e.Dir!="" && (e.Dir==null || !Path.IsPathRooted(e.Dir)))throw new Exception(e.Name+" 的工作目录无效。");
           if(!seen.Add(Path.GetFullPath(e.File)))throw new Exception("队列中已有 "+e.Name+"，请编辑原条目。");
@@ -259,7 +261,8 @@ namespace Morning {
                     }
                 }
             }
-        }catch{err.Add("应用包");}
+         }catch{err.Add("应用包");}
+        if(full){Catalog.AddApps(all,err);Catalog.Related(all,err);}
         warning=String.Join("、",err.Distinct());return all;
     }
     static void Tasks(object folder,List<Source> list,List<string> errors,int level,bool full){
@@ -328,9 +331,10 @@ namespace Morning {
          Marshal.FinalReleaseComObject(shell);
        }catch{err.Add("开始菜单");}
     }
-    public static bool CanWait(Source s){return s.Kind=="Service"||s.Kind=="Driver"||s.Kind=="Task"||LocalExe(s.File);}
+    public static bool CanWait(Source s){return s.Package!=""||s.Kind=="Service"||s.Kind=="Driver"||s.Kind=="Task"||LocalExe(s.File);}
     public static bool Ready(Entry item){
         try{
+            if(item.Package!="")return Catalog.PackageRunning(item.Package.Split('!')[0]);
             if(item.Observe.StartsWith("Service|")||item.Observe.StartsWith("Driver|")){
                 using(var svc=new System.ServiceProcess.ServiceController(item.Observe.Substring(item.Observe.IndexOf('|')+1)))return svc.Status==System.ServiceProcess.ServiceControllerStatus.Running;
             }
@@ -344,7 +348,7 @@ namespace Morning {
     }
  }
  public class Change { public string Kind,Key,Old,Next; }
- public class Journal {public List<Change> Changes=new List<Change>(); public string Before,After; public bool Exists; }
+ public class Journal {public List<Change> Changes=new List<Change>(); public string Before,After,Revision; public bool Exists; }
  public class Host {
     public virtual string Read(string kind,string key){
         if(kind=="Manager"){
@@ -392,7 +396,12 @@ namespace Morning {
     public static Plan Unpack(string text){
        var p=Decode<Plan>(Open(Decode<Dictionary<string,string>>(text)["plan"]));p.Check();return p;
     }
-    public static Plan Load(){var p=File.Exists(Config)?Unpack(File.ReadAllText(Config)):new Plan();p.Normalize();return p;}
+    public static Plan Load(){
+        string raw=File.Exists(Config)?File.ReadAllText(Config):null;
+        var p=raw!=null?Unpack(raw):new Plan();
+        p.DiskRevision=raw==null?"":Hash(raw);p.Normalize();return p;
+    }
+    public static string DiskStamp(){return File.Exists(Config)?Hash(File.ReadAllText(Config)):"";}
     public static string DraftFile {get{return Path.Combine(Root,"配置","启动草稿.json");}}
     public static void Export(Plan p,string file){p.Check();if(!Path.GetExtension(file).Equals(".json",StringComparison.OrdinalIgnoreCase)||Inventory.Same(Path.GetFullPath(file),Config))throw new Exception("请另选 JSON 草稿文件。");Atomic(file,Pretty(Json(p)));}
     public static string Pretty(string json){
@@ -431,11 +440,11 @@ namespace Morning {
     public static Journal Prepare(Plan old,Plan p,List<Source> src){
         old.Check();p.Check();
         if(p.RestoreWorkspace&&!File.Exists(p.WorkspaceFile))throw new Exception("请在运行设置选取工作区管理程序。");
-        if(Json(Load())!=Json(old))throw new Exception("已应用的配置发生变化，请重新打开程序。");
+        if(DiskStamp()!=old.DiskRevision)throw new Exception("已应用的配置发生变化，请重新打开程序。");
         string curr=OS.Read("Manager",Inventory.Manager);
         if(curr!=""&&curr!=Cmd)throw new Exception("自启管理器已有其他安装路径，请先处理原入口。");
         if(p.RestoreWorkspace&&p.Items.Any(e=>e.Enabled&&Inventory.Same(e.File,p.WorkspaceFile)))throw new Exception("工作区管理已通过队尾联动。请将单独的工作区管理条目移出队列，以免重复运行。");
-        var j=new Journal{Before=Pack(old),Exists=File.Exists(Config)};
+        var j=new Journal{Before=File.Exists(Config)?File.ReadAllText(Config):Pack(old),Exists=File.Exists(Config),Revision=old.DiskRevision};
         var previous=old.Items.Where(x=>x.Original!=null).SelectMany(x=>new[]{x.Original}.Concat(x.Linked)).ToList();
         foreach(var e in p.Items){
            e.Linked=new List<Origin>();
@@ -456,6 +465,10 @@ namespace Morning {
         }
         foreach(var e in p.Items){
             if(e.Observe!="")continue;
+            if(e.Package!=""){
+                if(e.Enabled&&(!src.Any(s=>s.Package==e.Package)||Catalog.DisabledBySystem(src,e.Package)))throw new Exception(e.Name+" 已由 Windows 启动或应用身份已失效。请先检查“启动应用”。");
+                continue;
+            }
             if(e.Enabled&&(!File.Exists(e.File)||(!String.IsNullOrWhiteSpace(e.Dir)&&!Directory.Exists(e.Dir))))throw new Exception("请检查 "+e.Name+" 的程序路径与工作目录。");
             if(e.Original!=null){
                 var o=e.Original;
@@ -491,7 +504,7 @@ namespace Morning {
     }
     public static void Commit(Journal j){
         if(File.Exists(JournalPath))throw new Exception("存在未完成的变更，请重新打开应用。");
-        if(j.Exists!=File.Exists(Config)||Json(Load())!=Json(Unpack(j.Before)))throw new Exception("确认期间配置已改变。");
+        if(j.Exists!=File.Exists(Config)||DiskStamp()!=j.Revision)throw new Exception("确认期间配置已改变。");
         foreach(var c in j.Changes)if(OS.Read(c.Kind,c.Key)!=c.Old)throw new Exception("确认期间启动入口已改变，请刷新。");
         Backup(Unpack(j.Before));
         Atomic(JournalPath,Seal(Json(j)));
@@ -501,7 +514,7 @@ namespace Morning {
                 if(OS.Read(c.Kind,c.Key)!=c.Next)throw new Exception("无法核对原启动入口的状态。");
             }
             Atomic(Config,j.After);
-            if(Json(Load())!=Json(Unpack(j.After)))throw new Exception("写入验证失败。");
+            if(Load().DiskRevision!=Hash(j.After))throw new Exception("写入验证失败。");
             File.Delete(JournalPath);
         }catch{Recover();throw;}
     }
@@ -515,7 +528,7 @@ namespace Morning {
  }
  public class Runner {
     public Action<string,string> Report=Store.Log;
-    public Func<Entry,bool> Exists=e=>Inventory.Running(e.File);
+    public Func<Entry,bool> Exists=e=>e.Package!=""?Catalog.PackageRunning(e.Package.Split('!')[0]):Inventory.Running(e.File);
     public Func<Entry,bool> Launch=Start;
     public Func<bool> Busy=Pressure;
     public List<Source> Sources=new List<Source>();
@@ -526,6 +539,7 @@ namespace Morning {
         using(Process.Start(new ProcessStartInfo(p.WorkspaceFile,"--restore"){WorkingDirectory=Path.GetDirectoryName(p.WorkspaceFile),UseShellExecute=true})){}
     }
     static bool Start(Entry e){
+        if(e.Package!="")return Catalog.Launch(e.Package);
         var info=new ProcessStartInfo(e.File,e.Args){
             WorkingDirectory=String.IsNullOrWhiteSpace(e.Dir)?Path.GetDirectoryName(e.File):e.Dir,
             UseShellExecute=true,WindowStyle=e.Mode==1?ProcessWindowStyle.Minimized:e.Mode==2?ProcessWindowStyle.Hidden:ProcessWindowStyle.Normal};
@@ -563,7 +577,8 @@ namespace Morning {
         Action<string> say=msg=>Report(e.Name,"第 "+group+" 组 · "+msg+"  (+"+elapsed.Elapsed.TotalSeconds.ToString("0.0")+"s)");
         try {
             if(e.Observe!=""){if(Sim){say("检查依赖");return;}var sw=Stopwatch.StartNew();while(!Inventory.Ready(e)){if(sw.Elapsed.TotalSeconds>=e.Timeout){say("依赖等待超时，继续下一项");return;}Thread.Sleep(800);}say("依赖已满足");return;}
-            if(!File.Exists(e.File)||(!String.IsNullOrWhiteSpace(e.Dir)&&!Directory.Exists(e.Dir))){say("文件或目录缺失");return;}
+            if(e.Package!=""&&Catalog.DisabledBySystem(Sources,e.Package)){say("原生入口已开启，跳过");return;}
+            if(e.Package==""&&(!File.Exists(e.File)||(!String.IsNullOrWhiteSpace(e.Dir)&&!Directory.Exists(e.Dir)))){say("文件或目录缺失");return;}
             if(Sources.Any(s=>s.Real&&s.On&&Inventory.Same(s.File,e.File))){say("原入口仍开启，跳过重复启动");return;}
             if(e.Original!=null&&Store.OriginalStatus(e,Sources)!=""){say("原入口发生变化，已跳过");return;}
             if(Sim){say(e.Skip&&Exists(e)?"已在运行，将跳过":"检查通过");return;}

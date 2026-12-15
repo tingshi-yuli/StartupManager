@@ -127,6 +127,7 @@ namespace Morning {
             var dlg=new Microsoft.Win32.OpenFileDialog{Filter="Windows 应用程序|*.exe"};
             if(dlg.ShowDialog(this)==true){file.Text=dlg.FileName;dir.Text=Path.GetDirectoryName(dlg.FileName);if(name.Text=="")name.Text=Path.GetFileNameWithoutExtension(dlg.FileName);}
         });
+        if(e.Package!=""){file.IsReadOnly=true;browse.IsEnabled=false;dir.IsEnabled=args.IsEnabled=mode.IsEnabled=false;}
         if(e.Original!=null){file.IsReadOnly=true;browse.IsEnabled=false;}
         var row1=Cols("* 160 142",Field("启动分组",group),Gap(Field("组内延迟（秒）",delay),12),Gap(Field("窗口方式",mode),12));
         var row2=Cols("* 110 138 82",Field("等待进程（可选）",wait),Gap(Field("超时（秒）",timeout),10),Gap(Field("超时处理",fail),10),Gap(Field("重试次数",retry),10));
@@ -143,7 +144,7 @@ namespace Morning {
              e.Name=name.Text.Trim();e.File=file.Text.Trim().Trim('"');e.Dir=dir.Text.Trim().Trim('"');e.Args=args.Text.Trim();
              e.BatchId=batches[group.SelectedIndex].Id;e.Mode=mode.SelectedIndex;e.Delay=Num(delay,"延迟",0,3600);
              e.Timeout=Num(timeout,"超时",1,3600);e.Retry=Num(retry,"重试次数",0,3);e.Wait=wait.Text.Trim();e.Continue=fail.SelectedIndex==1;
-             if(!File.Exists(e.File)||(!String.IsNullOrEmpty(e.Dir)&&!Directory.Exists(e.Dir)))throw new Exception("请检查应用和工作目录是否存在。");
+             if(e.Package==""&&(!File.Exists(e.File)||(!String.IsNullOrEmpty(e.Dir)&&!Directory.Exists(e.Dir))))throw new Exception("请检查应用和工作目录是否存在。");
              validate(e);DialogResult=true;
            }catch(Exception ex){Warn(ex.Message);}
         },true);
@@ -278,7 +279,7 @@ namespace Morning {
                 foreach(var e in group.Where(x=>x.Enabled)){
                     if(e.Observe!=""){report.AppendLine(e.Name+" · 原生依赖 · "+(Inventory.Ready(e)?"已满足":"未就绪"));continue;}
                     string status=e.Skip&&Inventory.Running(e.File)?"检测到已运行，届时跳过":"路径可用";
-                    if(!File.Exists(e.File)||(e.Dir!=""&&!Directory.Exists(e.Dir)))status="文件或目录缺失";
+                    if(e.Package!=""&&Catalog.Valid(e.Package))status="有效的应用标识";else if(!File.Exists(e.File)||(e.Dir!=""&&!Directory.Exists(e.Dir)))status="文件或目录缺失";
                     if(sources.Concat(extras).Any(x=>x.Real&&x.On&&Inventory.Same(x.File,e.File)&&(e.Original==null||e.Original.Id!=x.Id)))status="存在其他自启入口";
                     report.AppendLine("   "+e.Name+"   +"+e.Delay+" 秒   "+Mode(e.Mode)+"   ·   "+status);
                     if(e.Wait!=""||e.Network)report.AppendLine("   等待 "+e.Wait+(e.Network?" 网络":"")+"，超时 "+e.Timeout+" 秒");
@@ -308,7 +309,7 @@ namespace Morning {
         try {
             RefreshCore();
             string issues;var tasks=Inventory.Extra(out issues);
-            var j=Store.Prepare(applied,plan,sources.Concat(tasks).ToList());
+            var j=Store.Prepare(applied,Store.Decode<Plan>(Store.Json(plan)),sources.Concat(tasks).ToList());
             if(j.Changes.Any(c=>Inventory.Global(c.Kind))&&!Inventory.Elevated())throw new Exception("方案含全机启动开关。请先保存草稿，退出后以管理员身份启动本程序，再应用。");
             var message=new StringBuilder();
             int n=0;
@@ -344,8 +345,12 @@ namespace Morning {
         }catch(Exception ex){Warn("未能应用方案。\n\n"+ex.Message);}
     }
     FrameworkElement LogPage(){
-        var head=Head("启动记录","仅记录本应用的操作。已发起启动不代表主窗口已就绪。",Gap(Btn("打开文件夹",()=>Reveal(Store.Logs)),0,0,8),Btn("刷新",()=>Go(2)));
+        var head=Head("启动记录","区分 Windows 登录记录与本应用的调度结果，启动命令不代表窗口已就绪。",Gap(Btn("打开文件夹",()=>Reveal(Store.Logs)),0,0,8),Btn("刷新",()=>Go(2)));
         var p=V();
+        var native=Catalog.LoginEvents();if(native.Count>0){
+           p.Children.Add(Gap(T("Windows 最近一批登录命令",15,Ink,true),0,4,0,8));
+           foreach(string item in native){var a=item.Split('\t');if(a.Length==3)p.Children.Add(Gap(Cols("150 * 170",T(a[0],12,Sub),T(a[1]),T(a[2],12,Sub)),0,4,0,4));}
+        }
         if(Directory.Exists(Store.Logs))foreach(var file in Directory.GetFiles(Store.Logs,"????-??-??.log").OrderByDescending(x=>x).Take(15)){
             p.Children.Add(Gap(T(Path.GetFileNameWithoutExtension(file),15,Ink,true),0,14,0,9));
             foreach(string l in File.ReadLines(file).Reverse().Take(150)){

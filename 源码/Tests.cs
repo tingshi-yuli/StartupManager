@@ -76,7 +76,10 @@ namespace Morning {
         var item=new Entry{File=Path.Combine(Environment.SystemDirectory,"notepad.exe"),Name="fixture"};
         var src=new Source{Kind="Run",Key="Fixture",Can=true,On=true,File=item.File,Fingerprint="test",State=Convert.ToBase64String(new byte[]{2,0,0,0,0,0,0,0,0,0,0,0})};
         item.Original=src.ToOrigin();
-        var host=(MemoryHost)Store.OS;host.Write("Run","Fixture",src.State);
+        var host=(MemoryHost)Store.OS;
+        var staged=Store.Prepare(new Plan(),new Plan(),new List<Source>());
+        Store.Atomic(Store.Config,Store.Pack(new Plan()));bool busy=false;try{Store.Commit(staged);}catch{busy=true;}
+        Assert(busy,"detect config change after preview");File.Delete(Store.Config);host.Write("Run","Fixture",src.State);
         var target=new Plan{Items=new List<Entry>{item}};
         var source=new List<Source>{src};var journal=Store.Prepare(new Plan(),target,source);
         host.ThrowNext=true;bool rolled=false;
@@ -126,7 +129,7 @@ namespace Morning {
            ui.Go(1);Render(ui,"inventory",1100,682);
            for(int i=2;i<=5;i++){ui.Go(i);Render(ui,"tab"+i,998,607);}
            ui.Go(0);Render(ui,"compact",934,525);
-           if(ui.plan.Items.Count>1){
+           if(ui.plan.Items.Count>1&&ui.plan.Batches[0].Id==ui.plan.Items[0].BatchId){
               var item=ui.plan.Items[0];ui.plan.Shift(item,1);ui.Go(0);Assert(ui.plan.Groups()[1].Contains(item),"editor updates queue order");
               Render(ui,"reordered",1100,650);
               var sw=Find<CheckBox>((DependencyObject)ui.Content).First();

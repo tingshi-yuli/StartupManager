@@ -14,6 +14,7 @@ namespace Morning {
     Button addChecked;TextBlock counter;
     List<Source> All(){return sources.Concat(extras).ToList();}
     Entry FromSource(Source s){
+       if(s.Package!="")return new Entry{Name=s.Title,Package=s.Package,File=s.File};
        var existing=applied.Items.FirstOrDefault(e=>e.Original!=null&&e.Original.Id==s.Id);
        if(existing!=null)return existing.Clone();
        return new Entry{Name=s.Title,File=s.File,Args=s.Args,Dir=Directory.Exists(s.Dir)?s.Dir:"",Original=s.Real?s.ToOrigin():null,Enabled=true};
@@ -140,10 +141,10 @@ namespace Morning {
           var s=source;
           if(s.Kind=="Program")s=All().FirstOrDefault(x=>x.Real&&x.On&&Inventory.Same(x.File,source.File))??All().FirstOrDefault(x=>x.Real&&x.Can&&Inventory.Same(x.File,source.File))??source;
           if(s.Can){
-             if(plan.Items.Any(x=>x.Observe==""&&Inventory.Same(x.File,s.File)))continue;
+             if(plan.Items.Any(x=>x.Observe==""&&(s.Package!=""?x.Package==s.Package:Inventory.Same(x.File,s.File))))continue;
              var e=FromSource(s);e.BatchId=plan.Batches[target].Id;plan.Items.Add(e);added++;
           }else if(Inventory.CanWait(s)&&!plan.Items.Any(x=>x.Observe==s.Id)){
-             plan.Items.Add(new Entry{Name=s.Title.Length>97?s.Title.Substring(0,97):s.Title,Observe=s.Id,File=Inventory.LocalExe(s.File)?s.File:"",BatchId=plan.Batches[target].Id,Timeout=12});added++;
+             plan.Items.Add(new Entry{Name=s.Title.Length>97?s.Title.Substring(0,97):s.Title,Observe=s.Id,Package=s.Package,File=Inventory.LocalExe(s.File)?s.File:"",BatchId=plan.Batches[target].Id,Timeout=12});added++;
           }
         }
         selected.Clear();Go(0);State("已加入 "+added+" 项，已在队列的应用自动去重。尚未应用。");
@@ -160,7 +161,7 @@ namespace Morning {
         var h=Head("应用与自启项","批量选择应用，再加入一个组。原生服务和驱动只作为等待条件。",
           Gap(Btn("从文件添加",()=>AddFile(null)),0,0,8),Btn("刷新",()=>{selected.Clear();RefreshAll();},false,"\uE72C"));
         var search=Input(query);search.ToolTip="搜索应用、入口或路径";
-        var select=new ComboBox{ItemsSource=new[]{"全部来源","可调度","已启用","已停用","已开应用","开始菜单","用户注册表","系统注册表","启动文件夹","软件计划任务","Windows 任务","应用包","自动服务","驱动","RunOnce","策略启动"},SelectedItem=mode};
+        var select=new ComboBox{ItemsSource=new[]{"全部来源","可调度","已启用","已停用","已开应用","开始菜单","商店应用","关联进程","用户注册表","系统注册表","启动文件夹","软件计划任务","Windows 任务","应用包","自动服务","驱动","RunOnce","策略启动"},SelectedItem=mode};
         target=Math.Max(0,Math.Min(target,plan.Batches.Count-1));
         var dest=new ComboBox{ItemsSource=plan.Batches.Select((b,i)=>(i+1)+"  "+b.Name).ToList(),SelectedIndex=target};
         dest.SelectionChanged+=(s,a)=>{if(dest.SelectedIndex>=0)target=dest.SelectedIndex;};
@@ -177,13 +178,13 @@ namespace Morning {
            (mode=="全部来源"||mode==x.Type||(mode=="启动文件夹"&&x.Type.Contains("启动文件夹"))||mode=="可调度"&&x.Can||mode=="已启用"&&x.On||mode=="已停用"&&!x.On&&x.Kind!="Program"))
            .OrderByDescending(x=>x.Can&&x.Kind!="Program").ThenByDescending(x=>x.On&&x.Can).ThenByDescending(x=>x.Kind=="Program").ThenBy(x=>x.Type).ThenBy(x=>x.Title).ToList();
         Action count=()=>{
-           counter.Text=list.Count+" 条结果   ·   自启入口 "+all.Count(x=>x.Kind!="Program")+"   ·   候选应用 "+all.Count(x=>x.Kind=="Program")+"   ·   已选 "+selected.Count+(!loaded?"   正在读取…":warning+extraWarning==""?"":"   读取受限 "+warning+" "+extraWarning);
+           counter.Text=list.Count+" 条结果   ·   自启入口 "+all.Count(x=>x.Kind!="Program"&&x.Kind!="Child")+"   ·   候选 "+all.Count(x=>x.Kind=="Program")+"   ·   关联 "+all.Count(x=>x.Kind=="Child")+"   ·   已选 "+selected.Count+(!loaded?"   正在读取…":warning+extraWarning==""?"":"   读取受限 "+warning+" "+extraWarning);
            addChecked.IsEnabled=selected.Count>0;
         };count();
         foreach(var src in list){
             var s=src;
             if(src.Kind=="Program")s=all.FirstOrDefault(x=>x.Real&&x.On&&Inventory.Same(x.File,src.File))??src;
-            var existing=plan.Items.FirstOrDefault(x=>s.Can?x.Observe==""&&Inventory.Same(x.File,s.File):x.Observe==s.Id);
+            var existing=plan.Items.FirstOrDefault(x=>s.Can?x.Observe==""&&(s.Package!=""?x.Package==s.Package:Inventory.Same(x.File,s.File)):x.Observe==s.Id);
             string action=s.Can?(Inventory.Global(s.Kind)?"全机调度":"选择应用"):Inventory.CanWait(s)?"等待就绪":"系统管理";
             var box=new CheckBox{IsChecked=selected.Contains(src),VerticalAlignment=VerticalAlignment.Center,IsEnabled=existing==null&&(s.Can||Inventory.CanWait(s))};
             box.Click+=(o,e)=>{if(box.IsChecked==true)selected.Add(src);else selected.Remove(src);count();};
@@ -194,7 +195,7 @@ namespace Morning {
             });
             b.ToolTip=s.Can?"选择后点击上方“加入所选”":s.Info+" · "+(Inventory.CanWait(s)?"加入等待条件，不修改系统开关":"打开系统启动设置");
             var title=T(src.Title,13,Ink,true);title.ToolTip=src.Key;
-            string detail=src.Kind=="Service"||src.Kind=="Driver"?src.Info+" · "+src.Key:src.File;
+            string detail=src.Kind=="Service"||src.Kind=="Driver"||src.Kind=="Child"?src.Info+" · "+src.Key:src.File;
             var path=T(detail,11.5,Soft);path.ToolTip=detail;
             bool managed=applied.Items.Any(x=>x.Original!=null&&x.Original.Id==src.Id);
             var line=Cols("29 * 114 84 107",box,V(title,Gap(path,0,3)),T(src.Type,12,Sub),Pill(src.Kind=="Program"?"候选":managed&&src.On?"重复入口":managed?"已接管":src.On?"已启用":"已停用",src.On&&!managed),b);
