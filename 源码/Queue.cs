@@ -1,208 +1,416 @@
 using System;
-using System.Linq;
 using System.IO;
+using System.Linq;
+using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Diagnostics;
-using System.Collections.Generic;
-using System.Threading.Tasks;
-namespace Morning {
- public partial class MainDesk {
-    int target; HashSet<Source> selected=new HashSet<Source>();
-    Button addChecked;TextBlock counter;
-    List<Source> All(){return sources.Concat(extras).ToList();}
-    Entry FromSource(Source s){
-       if(s.Package!="")return new Entry{Name=s.Title,Package=s.Package,File=s.File};
-       var existing=applied.Items.FirstOrDefault(e=>e.Original!=null&&e.Original.Id==s.Id);
-       if(existing!=null)return existing.Clone();
-       return new Entry{Name=s.Title,File=s.File,Args=s.Args,Dir=Directory.Exists(s.Dir)?s.Dir:"",Original=s.Real?s.ToOrigin():null,Enabled=true};
-    }
-    void Seed(){
-        plan.Batches.Clear();var first=plan.Add("网络与桌面工具");var chat=plan.Add("常用应用",2);var rest=plan.Add("其他登录应用",5);
-        string issue;extras=Inventory.Extra(out issue,false);extraWarning=issue;
-        var available=All().Where(x=>x.Can&&x.On&&!Inventory.Global(x.Kind)).ToList();
-        foreach(var s in available.OrderBy(x=>Inventory.Same(Path.GetFileName(x.File),"clash-verge.exe")?0:Inventory.Same(Path.GetFileName(x.File),"windhawk.exe")?1:2)){
-            if(plan.Items.Any(other=>Inventory.Same(other.File,s.File)))continue;
-            var n=Path.GetFileName(s.File).ToLowerInvariant();
-            if(s.Kind=="Task"&&n!="clash-verge.exe")continue;
-            if(All().Any(x=>x.Real&&x.On&&x.Id!=s.Id&&Inventory.Same(x.File,s.File)))continue;
-            var e=FromSource(s);e.BatchId=new[]{"clash-verge.exe","windhawk.exe","listary.exe"}.Contains(n)?first.Id:(n=="qq.exe"||n=="weixin.exe"||n=="token monitor.exe")?chat.Id:rest.Id;
-            if(n=="windhawk.exe")e.Name="Windhawk";
-            if((n=="qq.exe"&&e.Args=="/background")||(n=="weixin.exe"&&e.Args=="-autorun"))e.Args="";
-            plan.Items.Add(e);
+using System.Windows.Automation;
+using System.Windows.Threading;
+
+namespace Morning
+{
+    public partial class Editor : Desk
+    {
+        internal Checklist plan;
+        string saved;
+        TextBlock count, status, progress;
+        Button undoButton;
+        ScrollViewer scroll;
+        readonly StackPanel body=V();
+        readonly HashSet<AppRequest> expanded=new HashSet<AppRequest>();
+        readonly Dictionary<string,string> iconPaths=new Dictionary<string,string>();
+        readonly Dictionary<object,FrameworkElement> targets=new Dictionary<object,FrameworkElement>();
+        readonly HashSet<TextBox> invalid=new HashSet<TextBox>();
+        Action undo;
+        object moving;
+        readonly string dragKey="Checklist."+Guid.NewGuid().ToString("N");
+
+        public Editor(Files store,Checklist initial)
+        {
+            files=store;
+            plan=initial;
+            saved=Format.Json(plan);
+            Title="开机自启配置";
+            Width=Math.Min(970,SystemParameters.WorkArea.Width-34);
+            Height=Math.Min(Math.Min(1230,Math.Max(705,530+initial.All().Count()*42+initial.启动分组.Count*59)),SystemParameters.WorkArea.Height-36);
+            MinWidth=730;MinHeight=525;
+            count=T("",12,Sub);
+            progress=T("",12,Teal,true);
+            status=T("",12.5,Sub);
+            var brand=H(new Image{Source=Icon,Width=40,Height=40},
+                Gap(V(T("开机自启配置",22,Ink,true),Gap(count,0,3)),12));
+            var top=Cols("* a",brand,H(progress,Gap(Btn("添加应用",()=>AddApps(null),true,"\uE710"),19)));
+            var header=Box(Gap(top,25,17,25,17),"White",0,0,Line);
+            header.BorderThickness=M(0,0,0,1);
+            scroll=Scroll(Gap(body,24,16,21,20));
+            var history=Btn("历史清单",History,false,"\uE81C");
+            undoButton=Small("\uE7A7","撤销上次移除",Undo);
+            undoButton.Visibility=Visibility.Collapsed;
+            var bar=Cols("a * a",H(history,Gap(undoButton,8)),Gap(status,16,0,10),
+                H(Btn("预览清单",Preview,false,"\uE8A1"),Gap(Btn("保存配置",Save,true,"\uE74E"),10)));
+            var footer=Box(Gap(bar,24,15,24,15),"White",0,0,Line);
+            footer.BorderThickness=M(0,1,0,0);
+            Content=Fill(header,scroll,footer);
+            Redraw();
+            if(!File.Exists(files.Source))SetStatus("首次保存将生成 JSON 与 Markdown");
+            else SetStatus("仅编辑需求，不改动 Windows 设置");
+            PreviewKeyDown+=(s,e)=>{
+                if(Keyboard.Modifiers==ModifierKeys.Control){
+                    if(e.Key==Key.S){Save();e.Handled=true;}
+                    else if(e.Key==Key.P){Preview();e.Handled=true;}
+                    else if(e.Key==Key.N){AddApps(null);e.Handled=true;}
+                }else if(e.Key==Key.F5){Reload();e.Handled=true;}
+            };
+            Closing+=(s,e)=>{
+                if(!Dirty)return;
+                var choice=MessageBox.Show(this,"清单有未保存的调整，要保存后退出吗？","开机自启配置",
+                    MessageBoxButton.YesNoCancel,MessageBoxImage.Question,MessageBoxResult.Cancel);
+                if(choice==MessageBoxResult.Cancel)e.Cancel=true;
+                if(choice==MessageBoxResult.Yes){Save();e.Cancel=Dirty;}
+            };
         }
-        var monitor=Inventory.OpenApps().FirstOrDefault(x=>Inventory.Same(Path.GetFileName(x.File),"Token Monitor.exe"));
-        if(monitor==null)try{
-          string shortcut=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs),"Token Monitor.lnk");
-          if(File.Exists(shortcut)){
-            dynamic sh=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-            string f=sh.CreateShortcut(shortcut).TargetPath;
-            if(File.Exists(f))monitor=new Source{Key="Token Monitor",File=f,Kind="Program"};
-          }
-        }catch{}
-        if(monitor!=null&&!plan.Items.Any(x=>Inventory.Same(x.File,monitor.File))){var add=FromSource(monitor);add.BatchId=chat.Id;plan.Items.Add(add);}
-        plan.WorkspaceFile=DefaultWorkspace();plan.RestoreWorkspace=File.Exists(plan.WorkspaceFile);
-        plan.Normalize();
-    }
-    static string DefaultWorkspace(){return Path.GetFullPath(Path.Combine(Store.Root,"..","工作区","工作区管理.exe"));}
-    void StoreDraft(bool export){
-        try{
-           string path=Store.DraftFile;
-           if(export){
-            var dlg=new Microsoft.Win32.SaveFileDialog{Filter="启动方案 (*.json)|*.json",FileName="启动方案-"+DateTime.Now.ToString("yyyyMMdd")+".json"};
-            if(dlg.ShowDialog(this)!=true)return;path=dlg.FileName;
-           }
-           Store.Export(plan,path);
-           if(!export)firstView=Store.Json(plan);
-           State(export?"已导出 JSON，未改系统":"草稿已保存，下次打开继续编辑。系统未更改。");
-        }catch(Exception ex){Warn(ex.Message);}
-    }
-    void ImportDraft(){
-        var dlg=new Microsoft.Win32.OpenFileDialog{Filter="启动草稿 (*.json)|*.json"};
-        if(dlg.ShowDialog(this)!=true)return;
-        try{var copy=Store.Import(dlg.FileName);plan=copy;target=0;Go(0);State("已载入 JSON，请先核对路径和参数。未改系统。");}catch(Exception ex){Warn(ex.Message);}
-    }
-    void EditBatch(Batch b){
-        var w=new Window{Width=444,Height=340,Owner=this,ResizeMode=ResizeMode.NoResize,ShowInTaskbar=false,Title="分组设置",FontFamily=FontFamily,FontSize=13,Background=C(Paper),WindowStartupLocation=WindowStartupLocation.CenterOwner};
-        var name=Input(b.Name);var delay=Input(b.Seconds.ToString());var ok=Btn("保存到队列",()=>{
-          int sec;if(!Int32.TryParse(delay.Text,out sec)||sec<0||sec>3600||name.Text.Trim()==""||name.Text.Length>32){MessageBox.Show(w,"填写 1–32 字的组名和 0–3600 秒的延迟。");return;}
-          b.Name=name.Text.Trim();b.Seconds=sec;w.DialogResult=true;
-        },true);
-        var bar=H(Btn("取消",()=>w.DialogResult=false),Gap(ok,9));bar.HorizontalAlignment=HorizontalAlignment.Right;
-        w.Content=Gap(Fill(V(T("分组设置",19,Ink,true),Field("组名",name),Field("整组等待（秒）",delay)),Gap(Wrap("上一组结束后再等待这段时间。组内应用同时开始计时。",12),0,10),bar),20,18,20,18);
-        if(w.ShowDialog()==true){if(!plan.Batches.Contains(b))plan.Batches.Add(b);Go(0);}
-    }
-    void AttachDrop(FrameworkElement tile,Batch b,Entry before=null){
-        tile.AllowDrop=true;
-        tile.DragOver+=(s,e)=>{if(e.Data.GetDataPresent("Morning.Item")){e.Effects=DragDropEffects.Move;tile.Opacity=.69;e.Handled=true;
-           double y=e.GetPosition(queueList).Y;if(y<36)queueList.ScrollToVerticalOffset(queueList.VerticalOffset-13);if(y>queueList.ActualHeight-36)queueList.ScrollToVerticalOffset(queueList.VerticalOffset+13);}};
-        tile.DragLeave+=(s,e)=>tile.Opacity=1;
-        tile.Drop+=(s,e)=>{tile.Opacity=1;if(e.Data.GetDataPresent("Morning.Item")){
-            var item=plan.Items.FirstOrDefault(x=>x.Id==(string)e.Data.GetData("Morning.Item"));
-            if(item!=null){plan.Place(item,b,before);Go(0);}e.Handled=true;
-        }};
-    }
-    void Pick(int idx){target=idx;query="";mode="全部来源";Go(1);}
-    FrameworkElement QueuePage(){
-        plan.Normalize();
-        var h=Head("启动队列",plan.Items.Count(x=>x.Enabled)+" 项启用   /   "+plan.Batches.Count+" 组   /   同组并行，按组依次执行",
-           Gap(Btn("模拟",Simulate,false,"\uE768"),0,0,8),Gap(Btn("新建组",()=>EditBatch(new Batch{Name="分组 "+(plan.Batches.Count+1)})),0,0,8),Btn("添加应用",()=>Pick(plan.Batches.Count-1),true,"\uE710"));
-        var content=V();
-        for(int i=0;i<plan.Batches.Count;i++){
-            int index=i;Batch b=plan.Batches[i];var members=plan.Items.Where(x=>x.BatchId==b.Id).ToList();
-            var up=Small("\uE74A","整组上移",()=>{plan.Move(index,index-1);Go(0);});up.IsEnabled=i>0;
-            var dn=Small("\uE74B","整组下移",()=>{plan.Move(index,index+1);Go(0);});dn.IsEnabled=i<plan.Batches.Count-1;
-            var drop=Small("\uE74D","删除空分组",()=>{if(members.Count==0&&plan.Batches.Count>1){plan.Batches.Remove(b);Go(0);}});drop.IsEnabled=members.Count==0&&plan.Batches.Count>1;
-            var caption=Cols("a * a",Gap(Pill((i+1).ToString("00")),0,0,10),T(b.Name+"  ·  "+members.Count,14,Ink,true),
-               H(Gap(Btn(b.Seconds==0?"立即开始":"等待 "+b.Seconds+" 秒",()=>EditBatch(b),false,"\uE823"),0,0,7),up,dn,Small("\uE70F","组名与延迟",()=>EditBatch(b)),drop,Small("\uE710","添加到本组",()=>Pick(index))));
-            var list=V(Box(Gap(caption,13,8,10,8),"#E7F4F2",0,8));
-            if(members.Count==0)list.Children.Add(Gap(T("拖动应用到这里，或点击右侧 ＋ 批量选择",12,Soft),18,17,0,17));
-            foreach(var e in members){
-                int idx=plan.Items.IndexOf(e);
-                string hint=e.Observe!=""?"原生依赖 · 最长等 "+e.Timeout+" 秒":e.Original==null?"手动添加":e.Original.Kind=="Task"?"登录任务":Inventory.Category(e.Original.Kind)=="Run"?"注册表":"启动文件夹";
-                if(e.Original!=null&&Inventory.Global(e.Original.Kind))hint+=" · 全机";
-                var details=V(T(e.Name,13.5,Ink,true),Gap(T(hint,11.5,Sub),0,2));details.ToolTip=e.File;
-                var moveUp=Small("\uE74A","移到上一组",()=>{plan.Shift(e,-1);Go(0);});moveUp.IsEnabled=i>0;
-                var moveDn=Small("\uE74B","移到下一组",()=>{plan.Shift(e,1);Go(0);});moveDn.IsEnabled=i<plan.Batches.Count-1;
-                var edit=Small("\uE70F","编辑",()=>EditOne(e,false));edit.IsEnabled=e.Observe=="";
-                var act=H(moveUp,moveDn,edit,Small("\uE711","移出队列，应用后恢复原入口",()=>{plan.Remove(e);Go(0);}));
-                var row=Cols("28 38 * 94 85 58 122",Glyph("\uE700",13,Soft),Logo(e.File??"",25),details,
-                   T(e.Observe!=""?"仅等待":e.Delay>0?"额外 "+e.Delay+" 秒":"跟随整组",12.5,Sub),
-                   T(e.Observe!=""?"原生管理":Mode(e.Mode),12.5,Sub),Switch(e.Enabled,"队列开关 · "+e.Name,on=>{e.Enabled=on;Go(0);}),act);
-                var tile=Box(Gap(row,15,8,9,8),"White",0,0,Line);tile.BorderThickness=M(0,1,0,0);
-                tile.MouseLeftButtonDown+=(s,a)=>{if(a.ClickCount==2&&e.Observe==""){EditOne(e,false);a.Handled=true;return;}down=a.GetPosition(tile);dragging=e;};
-                tile.MouseMove+=(s,a)=>{if(a.LeftButton!=MouseButtonState.Pressed){dragging=null;return;}
-                   if(dragging==e&&Math.Abs(a.GetPosition(tile).Y-down.Y)>=4){dragging=null;DragDrop.DoDragDrop(tile,new DataObject("Morning.Item",e.Id),DragDropEffects.Move);}};
-                tile.PreviewMouseLeftButtonUp+=(s,a)=>dragging=null;
-                AttachDrop(tile,b,e);list.Children.Add(tile);
+
+        bool Dirty { get { return invalid.Count>0 || Format.Json(plan)!=saved; } }
+        internal void SetStatus(string text,string details=null)
+        {
+            status.Text=text;status.ToolTip=details??text;
+        }
+        void Changed()
+        {
+            count.Text=plan.启动分组.Count+" 个分组   ·   "+plan.All().Count()+" 个应用";
+            progress.Text=Dirty?"未保存":File.Exists(files.Source)?"已保存":"新清单";
+            progress.Foreground=C(Dirty?"#98631A":Teal);
+            SetStatus(Dirty?"更改仅在编辑器中":"仅编辑需求，不改动 Windows 设置");
+        }
+
+        void Save()
+        {
+            try{
+                Check();
+                files.Save(plan);
+                saved=Format.Json(plan);
+                foreach(var item in plan.All()){
+                    string hint;
+                    if(iconPaths.TryGetValue(Choices.Key(item.名称),out hint))IconStore.Remember(files,item.名称,hint);
+                }
+                if(iconPaths.Count>0){iconPaths.Clear();Redraw();}
+                Changed();SetStatus("JSON 和 Markdown 已同步 · "+DateTime.Now.ToString("HH:mm:ss"));
+            }catch(Exception problem){SetStatus("保存未完成",problem.Message);Warn(problem.Message);}
+        }
+        void Check(){
+            if(invalid.Count>0)throw new InvalidDataException("请检查标红的秒数，填写 0 至 86400 的整数。");
+            plan.Validate();
+        }
+        void Reload(){
+            if(Dirty&&!Ask("重新加载将丢弃尚未保存的编辑，是否继续？"))return;
+            try{
+                var loaded=files.Load();plan=loaded;saved=Format.Json(plan);ClearUndo();expanded.Clear();
+                Redraw();files.SyncMarkdown();SetStatus("已重新读取 JSON");
+            }catch(Exception ex){Warn(ex.Message);}
+        }
+        void Redraw(object reveal=null)
+        {
+            double offset=scroll.VerticalOffset;
+            targets.Clear();invalid.Clear();body.Children.Clear();
+            for(int i=0;i<plan.启动分组.Count;i++)
+                body.Children.Add(Gap(GroupCard(plan.启动分组[i],i),0,0,0,13));
+            if(plan.启动分组.Count==0)
+                body.Children.Add(Gap(Wrap("清单内还没有分组。添加应用时也可以创建第一组。"),5,7,0,12));
+            var add=Btn("添加分组",NewGroup,false,"\uE710");add.Background=C("#F9FBFD");add.MinHeight=37;
+            body.Children.Add(add);
+            body.Children.Add(Requirements());
+            Changed();
+            scroll.ScrollToVerticalOffset(offset);
+            FrameworkElement target;
+            if(reveal!=null&&targets.TryGetValue(reveal,out target))
+                Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(()=>target.BringIntoView()));
+        }
+
+        TextBox Seconds(int value,string label,Action<int> update)
+        {
+            var t=Input(value.ToString(),label,5);t.Width=55;t.MinHeight=28;
+            t.HorizontalContentAlignment=HorizontalAlignment.Center;t.Padding=M(4,2,4,2);
+            t.TextChanged+=(s,e)=>{
+                int n;if(Int32.TryParse(t.Text,out n)&&n>=0&&n<=86400){
+                    invalid.Remove(t);t.BorderBrush=C("#CBD9E1");value=n;update(n);
+                }else{invalid.Add(t);t.BorderBrush=C(Red);}
+                Changed();
+            };
+            t.LostKeyboardFocus+=(s,e)=>{
+                if(invalid.Remove(t)){t.Text=value.ToString();SetStatus("秒数无效，已还原。");}
+            };
+            return t;
+        }
+
+        FrameworkElement Requirements()
+        {
+            var ws=plan.工作区联动;
+            var seconds=Seconds(ws.额外等待秒数,"工作区额外等待秒数",v=>ws.额外等待秒数=v);
+            var clock=H(Gap(T("额外等待",12,Sub),0,0,9),seconds,Gap(T("秒",12,Sub),6));
+            clock.IsEnabled=ws.启用;
+            var toggle=Switch(ws.启用,"工作区联动",on=>{ws.启用=on;clock.IsEnabled=on;Changed();});
+            var link=Cols("a * a",Gap(toggle,0,0,13),
+                V(T("工作区联动",14,Ink,true),Gap(T(ws.执行时机+"，只整理已打开的窗口。",12,Sub),0,4)),clock);
+            var goals=Lines(plan.总体目标,"总体目标");var notes=Lines(plan.其他要求,"其他要求");
+            goals.TextChanged+=(s,e)=>{plan.总体目标=goals.Text;Changed();};
+            notes.TextChanged+=(s,e)=>{plan.其他要求=notes.Text;Changed();};
+            var panel=V(link,Gap(T("总体目标",13,Ink,true),0,17,0,6),goals,
+                Gap(T("其他要求",13,Ink,true),0,14,0,6),notes,
+                Gap(Wrap("未列出或移除的应用保持原状。保存只更新需求清单，实际调整由你另行授权。",12),0,10));
+            return Gap(Box(panel,"White",17,10,Line),0,16);
+        }
+
+        FrameworkElement GroupCard(Group g,int index)
+        {
+            var label=Inline(g.名称,"分组名称 "+(index+1),60);
+            label.FontSize=14.5;label.FontWeight=FontWeights.SemiBold;
+            label.TextChanged+=(s,e)=>{g.名称=label.Text;Changed();};
+            var condition=SelectOne(Choices.Conditions,g.启动条件,"启动条件 "+g.名称,166);
+            condition.Background=Brushes.White;condition.BorderBrush=C("#D8E5E4");
+            var sec=Seconds(g.延迟秒数,"整组延迟秒数",n=>g.延迟秒数=n);
+            var duration=Gap(H(sec,Gap(T("秒",12,Sub),5)),6);
+            duration.Visibility=g.启动条件==Choices.Delay?Visibility.Visible:Visibility.Collapsed;
+            condition.SelectionChanged+=(s,e)=>{
+                string value=condition.SelectedItem as string;if(value==null)return;
+                g.启动条件=value;
+                if(value!=Choices.Delay){g.延迟秒数=0;sec.Text="0";duration.Visibility=Visibility.Collapsed;}
+                else duration.Visibility=Visibility.Visible;
+                Changed();
+            };
+            var menu=Small("\uE712","分组操作 · "+g.名称,()=>{});
+            menu.Click+=(s,e)=>{
+                var list=new ContextMenu();
+                AddMenu(list,"在本组添加应用",()=>AddApps(g));
+                AddMenu(list,"重命名",()=>{label.Focus();label.SelectAll();});
+                AddMenu(list,g.允许并行?"改为组内依次启动":"改为组内并行启动",()=>{g.允许并行=!g.允许并行;Redraw(g);});
+                AddMenu(list,"分组上移",()=>{plan.MoveGroup(g,index-1);Redraw(g);},index>0);
+                AddMenu(list,"分组下移",()=>{plan.MoveGroup(g,index+2);Redraw(g);},index<plan.启动分组.Count-1);
+                list.Items.Add(new Separator());AddMenu(list,"删除分组",()=>DeleteGroup(g));OpenMenu(menu,list);
+            };
+            var number=Box(T((index+1).ToString("00"),12,Teal,true),"#D3EEE7",0,6);
+            number.Padding=M(7,4,7,4);number.VerticalAlignment=VerticalAlignment.Center;
+            var order=T(g.允许并行?"组内并行":"依次启动",12,Sub);
+            var header=Cols("28 a * a a",
+                Grip(g,"拖动分组 "+g.名称),number,Gap(label,8,0,7),
+                Gap(order,0,0,13),H(condition,duration,Gap(menu,7)));
+            var headBox=Box(Gap(header,13,8,12,8),"#EAF5F3",0,9);
+            var rows=V(headBox);
+            if(g.应用.Count==0){
+                var empty=Btn("拖入应用，或点击从列表添加",()=>AddApps(g));
+                empty.Foreground=C(Soft);empty.BorderBrush=Brushes.Transparent;
+                rows.Children.Add(Gap(empty,5,6,5,6));
             }
-            var group=Box(list,"White",0,9,Line);AttachDrop(group,b);content.Children.Add(Gap(group,0,0,3,12));
+            for(int i=0;i<g.应用.Count;i++)rows.Children.Add(AppRow(g,g.应用[i],i));
+            var card=Box(rows,"White",0,10,"#DCE5EB");targets[g]=card;
+            DropZone(card,g,index,null);
+            return card;
         }
-        queueList=Scroll(content);
-        var link=Switch(plan.RestoreWorkspace,"队列结束后恢复工作区",on=>{plan.RestoreWorkspace=on;if(plan.WorkspaceFile=="")plan.WorkspaceFile=DefaultWorkspace();State();});
-        var tip=Gap(Cols("* a",H(link,Gap(T("完成后按屏幕归位",12.5,Sub),9)),H(Btn("导入 JSON",ImportDraft),Gap(Btn("导出 JSON",()=>StoreDraft(true)),8))),0,10,0,0);
-        var pane=Fill(h,queueList,tip);pane.AllowDrop=true;pane.Drop+=(s,x)=>{if(x.Data.GetDataPresent(DataFormats.FileDrop))foreach(string f in (string[])x.Data.GetData(DataFormats.FileDrop))AddFile(f);};
-        return pane;
-    }
-    void EditOne(Entry e,bool fresh){
-        if(fresh)e.BatchId=plan.Batches.Last().Id;
-        var dialog=new Edit(this,e,fresh,plan.Batches,x=>{
-            var copy=Store.Decode<Plan>(Store.Json(plan));if(fresh)copy.Items.Add(x);else copy.Items[plan.Items.IndexOf(e)]=x;copy.Check();
-        });
-        if(dialog.ShowDialog()!=true)return;
-        if(dialog.DeleteItem)plan.Remove(e);else if(fresh)plan.Items.Add(dialog.Item);else plan.Items[plan.Items.IndexOf(e)]=dialog.Item;
-        Go(0);
-    }
-    void AddSelected(){
-        var chosen=selected.ToList();int added=0;
-        foreach(var source in chosen){
-          var s=source;
-          if(s.Kind=="Program")s=All().FirstOrDefault(x=>x.Real&&x.On&&Inventory.Same(x.File,source.File))??All().FirstOrDefault(x=>x.Real&&x.Can&&Inventory.Same(x.File,source.File))??source;
-          if(s.Can){
-             if(plan.Items.Any(x=>x.Observe==""&&(s.Package!=""?x.Package==s.Package:Inventory.Same(x.File,s.File))))continue;
-             var e=FromSource(s);e.BatchId=plan.Batches[target].Id;plan.Items.Add(e);added++;
-          }else if(Inventory.CanWait(s)&&!plan.Items.Any(x=>x.Observe==s.Id)){
-             plan.Items.Add(new Entry{Name=s.Title.Length>97?s.Title.Substring(0,97):s.Title,Observe=s.Id,Package=s.Package,File=Inventory.LocalExe(s.File)?s.File:"",BatchId=plan.Batches[target].Id,Timeout=12});added++;
-          }
-        }
-        selected.Clear();Go(0);State("已加入 "+added+" 项，已在队列的应用自动去重。尚未应用。");
-    }
-    void LoadExtra(){
-        if(scanning||loaded)return;scanning=true;
-        Task.Run(()=>{
-            string err;var found=Inventory.Extra(out err);
-            Dispatcher.BeginInvoke(new Action(()=>{extras=found;extraWarning=err;loaded=true;scanning=false;if(tab==1)DrawSources();State();}));
-        });
-    }
-    StackPanel srcRows;
-    FrameworkElement SourcePage(){
-        var h=Head("应用与自启项","批量选择应用，再加入一个组。原生服务和驱动只作为等待条件。",
-          Gap(Btn("从文件添加",()=>AddFile(null)),0,0,8),Btn("刷新",()=>{selected.Clear();RefreshAll();},false,"\uE72C"));
-        var search=Input(query);search.ToolTip="搜索应用、入口或路径";
-        var select=new ComboBox{ItemsSource=new[]{"全部来源","可调度","已启用","已停用","已开应用","开始菜单","商店应用","关联进程","用户注册表","系统注册表","启动文件夹","软件计划任务","Windows 任务","应用包","自动服务","驱动","RunOnce","策略启动"},SelectedItem=mode};
-        target=Math.Max(0,Math.Min(target,plan.Batches.Count-1));
-        var dest=new ComboBox{ItemsSource=plan.Batches.Select((b,i)=>(i+1)+"  "+b.Name).ToList(),SelectedIndex=target};
-        dest.SelectionChanged+=(s,a)=>{if(dest.SelectedIndex>=0)target=dest.SelectedIndex;};
-        addChecked=Btn("加入所选",AddSelected,true);
-        srcRows=V();counter=T("",12,Sub);
-        search.TextChanged+=(s,a)=>{query=search.Text;DrawSources();};select.SelectionChanged+=(s,a)=>{mode=select.SelectedItem.ToString();DrawSources();};
-        var bar=Cols("55 * 165 172 104",T("搜索",13,Sub),search,Gap(select,10),Gap(dest,10),Gap(addChecked,8));
-        DrawSources();LoadExtra();
-        return Fill(V(h,bar,Gap(counter,0,10,0,9)),Box(Scroll(srcRows),"White",0,9,Line),Gap(Cols("* a",T("全机开关需管理员权限，依赖项不改动原生入口。",12,Sub),H(Btn("Windows 启动设置",()=>Process.Start(new ProcessStartInfo("ms-settings:startupapps"){UseShellExecute=true})),Gap(Btn("任务计划",()=>Process.Start("taskschd.msc")),7),Gap(Btn("服务",()=>Process.Start("services.msc")),7))),0,8));
-    }
-    void DrawSources(){
-        srcRows.Children.Clear();var all=All();
-        var list=all.Where(x=>(x.Key+" "+x.Title+" "+x.File).IndexOf(query,StringComparison.OrdinalIgnoreCase)>=0&&
-           (mode=="全部来源"||mode==x.Type||(mode=="启动文件夹"&&x.Type.Contains("启动文件夹"))||mode=="可调度"&&x.Can||mode=="已启用"&&x.On||mode=="已停用"&&!x.On&&x.Kind!="Program"))
-           .OrderByDescending(x=>x.Can&&x.Kind!="Program").ThenByDescending(x=>x.On&&x.Can).ThenByDescending(x=>x.Kind=="Program").ThenBy(x=>x.Type).ThenBy(x=>x.Title).ToList();
-        Action count=()=>{
-           counter.Text=list.Count+" 条结果   ·   自启入口 "+all.Count(x=>x.Kind!="Program"&&x.Kind!="Child")+"   ·   候选 "+all.Count(x=>x.Kind=="Program")+"   ·   关联 "+all.Count(x=>x.Kind=="Child")+"   ·   已选 "+selected.Count+(!loaded?"   正在读取…":warning+extraWarning==""?"":"   读取受限 "+warning+" "+extraWarning);
-           addChecked.IsEnabled=selected.Count>0;
-        };count();
-        foreach(var src in list){
-            var s=src;
-            if(src.Kind=="Program")s=all.FirstOrDefault(x=>x.Real&&x.On&&Inventory.Same(x.File,src.File))??src;
-            var existing=plan.Items.FirstOrDefault(x=>s.Can?x.Observe==""&&(s.Package!=""?x.Package==s.Package:Inventory.Same(x.File,s.File)):x.Observe==s.Id);
-            string action=s.Can?(Inventory.Global(s.Kind)?"全机调度":"选择应用"):Inventory.CanWait(s)?"等待就绪":"系统管理";
-            var box=new CheckBox{IsChecked=selected.Contains(src),VerticalAlignment=VerticalAlignment.Center,IsEnabled=existing==null&&(s.Can||Inventory.CanWait(s))};
-            box.Click+=(o,e)=>{if(box.IsChecked==true)selected.Add(src);else selected.Remove(src);count();};
-            var label=existing!=null?"队列中":action;var b=Btn(label,()=>{
-               if(existing!=null){if(existing.Observe=="")EditOne(existing,false);else Go(0);return;}
-               if(!box.IsEnabled){Process.Start(new ProcessStartInfo("ms-settings:startupapps"){UseShellExecute=true});return;}
-               if(box.IsChecked==true)selected.Remove(src);else selected.Add(src);box.IsChecked=selected.Contains(src);count();
+
+        FrameworkElement AppRow(Group g,AppRequest app,int index)
+        {
+            var name=Inline(app.名称,"应用名称 · "+app.名称,120);name.FontSize=13.5;
+            name.TextChanged+=(s,e)=>{app.名称=name.Text;Changed();};
+            var state=SelectOne(Choices.States,app.自启状态,"自启状态 · "+app.名称,111);
+            var behavior=SelectOne(Choices.Modes,app.启动方式,"启动方式 · "+app.名称,157);
+            behavior.Background=Brushes.White;behavior.BorderBrush=C("#E1E8ED");
+            Action color=()=>{
+                int n=state.SelectedIndex;
+                state.Background=C(n==0?"#E2F5EF":n==1?"#FDEDE9":"#EDF1F6");
+                state.Foreground=C(n==0?Teal:n==1?Red:Sub);
+                behavior.IsEnabled=n==0;
+            };
+            color();
+            state.SelectionChanged+=(s,e)=>{if(state.SelectedIndex<0)return;app.自启状态=(string)state.SelectedItem;color();Changed();};
+            behavior.SelectionChanged+=(s,e)=>{if(behavior.SelectedIndex>=0){app.启动方式=(string)behavior.SelectedItem;Changed();}};
+            var note=Lines(app.备注,"特殊要求 · "+app.名称,4000);note.MinHeight=46;
+            var detail=Gap(Cols("68 *",T("特殊要求",12,Sub),note),45,0,18,10);
+            detail.Visibility=expanded.Contains(app)?Visibility.Visible:Visibility.Collapsed;
+            var annotate=Small("\uE70B","备注 · "+app.名称,()=>{
+                if(!expanded.Add(app)){expanded.Remove(app);detail.Visibility=Visibility.Collapsed;}
+                else{detail.Visibility=Visibility.Visible;note.Focus();note.CaretIndex=note.Text.Length;note.BringIntoView();}
             });
-            b.ToolTip=s.Can?"选择后点击上方“加入所选”":s.Info+" · "+(Inventory.CanWait(s)?"加入等待条件，不修改系统开关":"打开系统启动设置");
-            var title=T(src.Title,13,Ink,true);title.ToolTip=src.Key;
-            string detail=src.Kind=="Service"||src.Kind=="Driver"||src.Kind=="Child"?src.Info+" · "+src.Key:src.File;
-            var path=T(detail,11.5,Soft);path.ToolTip=detail;
-            bool managed=applied.Items.Any(x=>x.Original!=null&&x.Original.Id==src.Id);
-            var line=Cols("29 * 114 84 107",box,V(title,Gap(path,0,3)),T(src.Type,12,Sub),Pill(src.Kind=="Program"?"候选":managed&&src.On?"重复入口":managed?"已接管":src.On?"已启用":"已停用",src.On&&!managed),b);
-            var row=Box(Gap(line,14,8,14,8),"White",0,0,Line);row.BorderThickness=M(0,0,0,1);srcRows.Children.Add(row);
+            Action noteStatus=()=>{
+                annotate.Background=String.IsNullOrWhiteSpace(app.备注)?Brushes.Transparent:C("#E3F4F1");
+                annotate.ToolTip=String.IsNullOrWhiteSpace(app.备注)?"添加备注":app.备注;
+            };
+            noteStatus();note.TextChanged+=(s,e)=>{app.备注=note.Text;noteStatus();Changed();};
+            var more=Small("\uE712","应用操作 · "+app.名称,()=>{});
+            more.Click+=(s,e)=>{
+                var list=new ContextMenu();
+                AddMenu(list,"上移",()=>MoveBy(g,app,-1),index>0||g!=plan.启动分组.First());
+                AddMenu(list,"下移",()=>MoveBy(g,app,1),index<g.应用.Count-1||g!=plan.启动分组.Last());
+                foreach(var dest in plan.启动分组.Where(x=>x!=g))
+                    AddMenu(list,"移至 "+dest.名称,()=>{plan.MoveApp(app,dest,dest.应用.Count);Redraw(app);});
+                list.Items.Add(new Separator());AddMenu(list,"移出清单",()=>RemoveApp(g,app));
+                OpenMenu(more,list);
+            };
+            var cells=Cols("31 34 * 134 175 68",Grip(app,"拖动 "+app.名称),IconFor(app.名称),
+                Gap(name,0,0,10),state,behavior,H(annotate,Gap(more,5)));
+            var row=Box(V(Gap(cells,13,6,12,6),detail),"White",0,0,"#EEF1F4");row.BorderThickness=M(0,1,0,0);
+            targets[app]=row;DropZone(row,g,index,app);return row;
         }
-        if(list.Count==0)srcRows.Children.Add(EmptySource());
+
+        void MoveBy(Group g,AppRequest item,int direction)
+        {
+            int pos=g.应用.IndexOf(item)+direction;
+            if(pos<0||pos>=g.应用.Count){
+                int idx=plan.启动分组.IndexOf(g)+direction;
+                if(idx<0||idx>=plan.启动分组.Count)return;
+                var other=plan.启动分组[idx];
+                plan.MoveApp(item,other,direction<0?other.应用.Count:0);
+            }else plan.MoveApp(item,g,pos+(direction>0?1:0));
+            Redraw(item);
+        }
+        static void OpenMenu(FrameworkElement trigger,ContextMenu menu){
+            menu.PlacementTarget=trigger;
+            menu.Placement=System.Windows.Controls.Primitives.PlacementMode.Bottom;
+            menu.IsOpen=true;
+        }
+        static void AddMenu(ContextMenu menu,string title,Action action,bool enabled=true){
+            var m=new MenuItem{Header=title,IsEnabled=enabled};m.Click+=(s,e)=>action();menu.Items.Add(m);
+        }
+        FrameworkElement Grip(object value,string title){
+            var grip=Tip(Box(Glyph("\uE700",13,"#7E93A3"),"Transparent",2,3),title);
+            grip.Height=27;grip.Cursor=Cursors.SizeAll;
+            Point down=new Point();
+            grip.MouseLeftButtonDown+=(s,e)=>{down=e.GetPosition(this);grip.CaptureMouse();e.Handled=true;};
+            grip.MouseLeftButtonUp+=(s,e)=>grip.ReleaseMouseCapture();
+            grip.MouseMove+=(s,e)=>{
+                if(!grip.IsMouseCaptured||e.LeftButton!=MouseButtonState.Pressed||
+                   (e.GetPosition(this)-down).Length<5)return;
+                grip.ReleaseMouseCapture();moving=value;
+                try{DragDrop.DoDragDrop(grip,new DataObject(dragKey,"move"),DragDropEffects.Move);}
+                finally{moving=null;}
+            };
+            return grip;
+        }
+
+        void DropZone(Border box,Group group,int slot,AppRequest item){
+            var original=box.BorderBrush;var thickness=box.BorderThickness;
+            Func<DragEventArgs,bool> accept=e=>moving!=null&&e.Data.GetDataPresent(dragKey)&&
+                (item==null||moving is AppRequest) &&
+                (item!=null || !(moving is AppRequest) || !group.应用.Any(app=>targets.ContainsKey(app)&&targets[app].IsMouseOver));
+            Action restore=()=>{box.BorderBrush=original;box.BorderThickness=thickness;};
+            box.AllowDrop=true;
+            box.AddHandler(DragDrop.DragOverEvent,new DragEventHandler((s,e)=>{
+                if(!accept(e))return;
+                bool after=e.GetPosition(box).Y>=box.ActualHeight/2;
+                box.BorderBrush=C("#168F80");box.BorderThickness=after?M(0,0,0,2):M(0,2);
+                double y=e.GetPosition(scroll).Y;
+                if(y<43)scroll.ScrollToVerticalOffset(scroll.VerticalOffset-15);
+                else if(y>scroll.ActualHeight-43)scroll.ScrollToVerticalOffset(scroll.VerticalOffset+15);
+                e.Effects=DragDropEffects.Move;e.Handled=true;
+            }),true);
+            box.AddHandler(DragDrop.DragLeaveEvent,new DragEventHandler((s,e)=>restore()),true);
+            box.AddHandler(DragDrop.DropEvent,new DragEventHandler((s,e)=>{
+                restore();if(!accept(e))return;
+                int offset=e.GetPosition(box).Y>=box.ActualHeight/2?1:0;
+                if(moving is Group)plan.MoveGroup((Group)moving,slot+offset);
+                else plan.MoveApp((AppRequest)moving,group,item==null?group.应用.Count:slot+offset);
+                var value=moving;moving=null;
+                Redraw(value);e.Handled=true;e.Effects=DragDropEffects.Move;
+            }),true);
+        }
+
+        void ClearUndo(){undo=null;undoButton.Visibility=Visibility.Collapsed;}
+        void Undo(){
+            var action=undo;if(action==null)return;
+            ClearUndo();action();Redraw();
+        }
+        void RemoveApp(Group group,AppRequest app){
+            int i=group.应用.IndexOf(app);group.应用.RemoveAt(i);
+            undo=()=>{
+                if(plan.Has(app.名称))return;
+                if(!plan.启动分组.Contains(group))plan.启动分组.Add(group);
+                group.应用.Insert(Math.Min(i,group.应用.Count),app);
+            };
+            undoButton.Visibility=Visibility.Visible;Redraw(group);
+            SetStatus("已移出清单，不会关闭此应用的自启");
+        }
+        void DeleteGroup(Group from){
+            Group target=null;
+            if(from.应用.Count>0){
+                var rest=plan.启动分组.Where(x=>x!=from).ToList();
+                var names=rest.Select(g=>"移至 "+g.名称).ToList();names.Add("仅从清单中移除这些应用");
+                var choose=SelectOne(names,names[0],"处理组内应用");
+                var w=Dialog("删除分组",480,320);
+                w.Content=Gap(Fill(V(T("删除「"+from.名称+"」",18,Ink,true),
+                    Gap(Wrap("组内有 "+from.应用.Count+" 个应用。移出清单不会更改它们在 Windows 中的启动行为。"),0,12,0,14),choose),
+                    new Border(),Actions(w,Btn("删除分组",()=>w.DialogResult=true,true))),22,22,22,20);
+                if(w.ShowDialog()!=true)return;
+                if(choose.SelectedIndex<rest.Count)target=rest[choose.SelectedIndex];
+            }
+            int i=plan.启动分组.IndexOf(from);
+            plan.RemoveGroup(from,target);
+            undo=()=>{
+                if(target!=null){
+                    foreach(var app in from.应用.ToList())if(!target.应用.Remove(app))from.应用.Remove(app);
+                }else from.应用.RemoveAll(x=>plan.Has(x.名称));
+                plan.启动分组.Insert(Math.Min(i,plan.启动分组.Count),from);
+            };
+            undoButton.Visibility=Visibility.Visible;Redraw();
+        }
+        void NewGroup(){
+            string label="新分组";int n=1;
+            while(plan.启动分组.Any(g=>g.名称==label))label="新分组 "+(++n);
+            var group=new Group{名称=label,启动条件=plan.启动分组.Count==0?"优先启动":"上一组启动后"};
+            plan.启动分组.Add(group);Redraw(group);
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(()=>{
+                if(!targets.ContainsKey(group))return;
+                var name=Descendants<TextBox>(targets[group]).FirstOrDefault();
+                if(name!=null){name.Focus();name.SelectAll();}
+            }));
+        }
+        internal static IEnumerable<T> Descendants<T>(DependencyObject el) where T:DependencyObject{
+            if(el is T)yield return (T)el;
+            for(int i=0;i<VisualTreeHelper.GetChildrenCount(el);i++)
+                foreach(var x in Descendants<T>(VisualTreeHelper.GetChild(el,i)))yield return x;
+        }
+
+        FrameworkElement Actions(Window w,Button primary,string close="取消"){
+            var bar=Gap(H(Cancel(w,close),Gap(primary,9)),0,15);
+            bar.HorizontalAlignment=HorizontalAlignment.Right;return bar;
+        }
+
+        void Preview(){
+            try{Check();ShowText(Format.Markdown(plan),null);}
+            catch(Exception e){Warn(e.Message);}
+        }
+        bool ShowText(string text,string version){
+            var w=Dialog(version==null?"预览清单":"历史清单预览",770,695);
+            var area=Lines(text,"Markdown 清单",Int32.MaxValue);area.MaxHeight=Double.PositiveInfinity;
+            area.MinHeight=0;area.IsReadOnly=true;area.TextWrapping=TextWrapping.Wrap;
+            area.FontFamily=new FontFamily("Cascadia Mono, Microsoft YaHei UI");
+            var copy=Btn("复制清单",()=>{try{Clipboard.SetText(text);w.Title="已复制清单";}catch{area.SelectAll();area.Focus();}},true,"\uE8C8");
+            var tools=H(copy);
+            if(version!=null)tools.Children.Add(Gap(Btn("载入此版本",()=>w.DialogResult=true),9));
+            var close=Cancel(w,"关闭");tools.Children.Add(Gap(close,9));tools.HorizontalAlignment=HorizontalAlignment.Right;
+            w.Content=Gap(Fill(Gap(T(version??"当前清单 · Markdown",17,Ink,true),0,0,0,12),area,Gap(tools,0,14)),20,18,20,18);
+            return w.ShowDialog()==true;
+        }
+        void History(){
+            var w=Dialog("历史清单",590,502);
+            var list=V();
+            foreach(string f in files.Snapshots()){
+                var file=f;
+                var when=File.GetLastWriteTime(file).ToString("yyyy-MM-dd   HH:mm:ss");
+                var open=Btn("查看",()=>{
+                  try{
+                    var snap=files.ReadHistory(file);
+                    if(!ShowText(Format.Markdown(snap),when))return;
+                    if(Dirty&&!Ask("载入将替换未保存的编辑。是否继续？"))return;
+                    plan=snap;ClearUndo();expanded.Clear();Redraw();
+                    SetStatus("已载入历史版本，保存后才会替换当前清单");w.DialogResult=true;
+                  }catch(Exception ex){Warn(ex.Message);}
+                });
+                list.Children.Add(Gap(Cols("* a",T(when,14,Ink,true),open),15,8,15,8));
+            }
+            if(list.Children.Count==0)list.Children.Add(Gap(Wrap("暂无历史版本。更改并保存清单时，会自动归档上一版。"),16,18,16));
+            var done=Cancel(w,"关闭");done.HorizontalAlignment=HorizontalAlignment.Right;
+            w.Content=Gap(Fill(Gap(T("历史清单",19,Ink,true),0,0,0,14),Box(Scroll(list),"White",0,8,Line),Gap(done,0,12)),19,18,19,18);
+            w.ShowDialog();
+        }
     }
-    FrameworkElement EmptySource(){return Gap(T("暂无匹配的入口，可切换来源或刷新。",13,Sub),24,24,24,24);}
- }
 }

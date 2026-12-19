@@ -2,90 +2,260 @@ using System;
 using System.IO;
 using System.Text;
 using System.Linq;
-using System.Diagnostics;
 using System.Collections.Generic;
-using System.Diagnostics.Eventing.Reader;
-using System.Runtime.InteropServices;
+using System.Diagnostics;
 using System.Management;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
-namespace Morning {
- public static class Catalog {
-    const string prefix=@"shell:AppsFolder\";
-    public static bool Valid(string id){
-        return !String.IsNullOrWhiteSpace(id)&&System.Text.RegularExpressions.Regex.IsMatch(id,@"^[a-zA-Z0-9_.-]+_[a-zA-Z0-9]+![a-zA-Z0-9_.-]+$");
+namespace Morning
+{
+    [Flags]
+    public enum Source
+    {
+        Open=1, Background=2, Installed=4, Menu=8, Startup=16
     }
-    public static bool DisabledBySystem(List<Source> items,string id){
-        return items.Any(s=>s.Kind=="AppX"&&s.On&&id.StartsWith(s.File+"!",StringComparison.OrdinalIgnoreCase));
+
+    // Volatile hints for the picker. Paths never enter the checklist.
+    public sealed class Suggestion
+    {
+        public string Name, File;
+        public Source Sources;
+        public int Rank;
+        public string Origin
+        {
+            get
+            {
+                if ((Sources & Source.Open)!=0) return "已打开";
+                if ((Sources & Source.Background)!=0) return "后台运行";
+                if ((Sources & Source.Startup)!=0) return "已有自启";
+                return (Sources & Source.Menu)!=0 ? "开始菜单" : "已安装";
+            }
+        }
     }
-    public static void AddApps(List<Source> list,List<string> err){
-        try{
-          dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
-          dynamic folder=shell.NameSpace("shell:AppsFolder");
-          foreach(dynamic raw in folder.Items()){
-             string id=raw.Path;if(!Valid(id))continue;
-             string family=id.Split('!')[0],name=raw.Name;
-             var same=list.Where(s=>s.Kind=="AppX"&&s.File==family).ToList();
-             var eligible=!DisabledBySystem(list,id);
-             foreach(var app in same){
-                 if(app.Package!="")continue;
-                 app.Label=name;app.Package=id;app.Can=eligible;app.Info=eligible?"按应用身份启动":"由 Windows 启动";
-             }
-             list.Add(new Source{Kind="Program",Key=id,Package=id,Label=name,Type="商店应用",Can=eligible,File=family,Info=eligible?"按应用身份启动":"原生入口已启用"});
-          }
-        }catch{err.Add("商店应用");}
-    }
-    [DllImport("kernel32.dll")]static extern IntPtr OpenProcess(uint mask,bool inherit,int pid);
-    [DllImport("kernel32.dll")]static extern bool CloseHandle(IntPtr h);
-    [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]static extern int GetPackageFamilyName(IntPtr h,ref int length,StringBuilder name);
-    public static bool PackageRunning(string family){
-        int session=Process.GetCurrentProcess().SessionId;
-        foreach(var proc in Process.GetProcesses())using(proc)try{
-           if(proc.SessionId!=session)continue;
-           IntPtr h=OpenProcess(4096,false,proc.Id);if(h==IntPtr.Zero)continue;
-           try{var name=new StringBuilder(300);int n=name.Capacity;if(GetPackageFamilyName(h,ref n,name)==0&&Inventory.Same(family,name.ToString()))return true;}finally{CloseHandle(h);}
-        }catch{}
-        return false;
-    }
-    public static bool Launch(string id){
-        if(!Valid(id))throw new Exception("应用身份无效");
-        using(Process.Start(new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe"),prefix+id){UseShellExecute=true})){}
-        return true;
-    }
-    public static List<string> LoginEvents(){
-        var rows=new List<string>();
-        try{
-            var query=new EventLogQuery("Microsoft-Windows-Shell-Core/Operational",PathType.LogName,"*[System[(EventID=9707 or EventID=62408)]]"){ReverseDirection=true};
-            using(var reader=new EventLogReader(query)){
-                DateTime? recent=null;
-                for(int i=0;i<150;i++)using(var e=reader.ReadEvent()){
-                    if(e==null||!e.TimeCreated.HasValue)break;
-                    DateTime date=e.TimeCreated.Value;
-                    if(recent==null)recent=date;
-                    if((recent.Value-date).TotalMinutes>12)break;
-                    string cmd=Convert.ToString(e.Properties.First().Value);
-                    var m=System.Text.RegularExpressions.Regex.Match(cmd,@"(?i)([^\\/:*?""<>|]+\.exe)\b");
-                    if(m.Success)rows.Add(date.ToString("MM-dd HH:mm:ss")+"\t"+m.Groups[1].Value.Trim()+"\tShell-Core 发起");
+
+    public static class IconStore
+    {
+        public static bool Local(string file)
+        {
+            try
+            {
+                return !String.IsNullOrEmpty(file) && file.Length>3 && file[1]==':' && file[2]=='\\'
+                    && file.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                    && new DriveInfo(file.Substring(0,3)).DriveType==DriveType.Fixed && File.Exists(file);
+            }
+            catch { return false; }
+        }
+
+        public static string Location(Files data,string name)
+        {
+            return Path.Combine(data.Icons,Format.Digest(Choices.Key(name)).Substring(0,24)+".png");
+        }
+
+        public static void Remember(Files data, string name, string file)
+        {
+            if (!Local(file)) return;
+            try
+            {
+                using (var icon=System.Drawing.Icon.ExtractAssociatedIcon(file))
+                {
+                    if (icon==null) return;
+                    Directory.CreateDirectory(data.Icons);
+                    using (var bmp=icon.ToBitmap()) bmp.Save(Location(data,name),System.Drawing.Imaging.ImageFormat.Png);
                 }
             }
-        }catch{}
-        rows.Reverse();return rows;
+            catch { /* Icons are optional. */ }
+        }
+
+        public static ImageSource Load(Files data,string name)
+        {
+            try
+            {
+                string path=Location(data,name);
+                if(!File.Exists(path))return null;
+                var img=new BitmapImage();
+                using (var stream=File.OpenRead(path))
+                {
+                    img.BeginInit();img.StreamSource=stream;
+                    img.CacheOption=BitmapCacheOption.OnLoad;img.DecodePixelWidth=32;img.EndInit();
+                }
+                img.Freeze();return img;
+            }
+            catch { return null; }
+        }
     }
-    public static void Related(List<Source> items,List<string> err){
-        try{
-            var parents=new Dictionary<uint,string>();
-            var known=new HashSet<string>(items.Where(x=>x.Real&&x.On&&Inventory.LocalExe(x.File)).Select(x=>x.File),StringComparer.OrdinalIgnoreCase);
-            using(var q=new ManagementObjectSearcher("SELECT ProcessId,Name FROM Win32_Service WHERE StartMode='Auto' AND State='Running'"))
-            using(var rows=q.Get())foreach(ManagementObject s in rows){uint id=(uint)s["ProcessId"];if(id!=0&&!parents.ContainsKey(id))parents.Add(id,(string)s["Name"]);}
-            using(var q=new ManagementObjectSearcher("SELECT ProcessId,ParentProcessId,Name,ExecutablePath FROM Win32_Process"))
-            using(var rows=q.Get()){
-                var list=rows.Cast<ManagementObject>().Select(o=>new{Id=(uint)o["ProcessId"],Parent=(uint)o["ParentProcessId"],File=(string)o["ExecutablePath"],Name=(string)o["Name"]}).ToList();
-                foreach(var a in list)if(known.Contains(a.File))parents[a.Id]=a.Name;
-                foreach(var group in list.Where(x=>Inventory.LocalExe(x.File)&&!Inventory.Protected(x.File)&&!known.Contains(x.File)&&parents.ContainsKey(x.Parent)).GroupBy(x=>x.File)){
-                    var first=group.First();if(first.Name==parents[first.Parent]||Inventory.Same(first.File,Store.Exe))continue;
-                    items.Add(new Source{Kind="Child",Key=first.Name,Type="关联进程",On=true,Info="父进程 / 服务 · "+parents[first.Parent],File=first.File});
+
+    public sealed class Catalog
+    {
+        readonly List<Suggestion> items=new List<Suggestion>();
+        readonly List<string> missed=new List<string>();
+        public IEnumerable<Suggestion> Items {get {return items.OrderBy(a=>a.Rank).ThenBy(a=>a.Name);}}
+        public string Missing {get{return String.Join("、",missed.Distinct());}}
+        static readonly string[] skip={
+            "update","updater","unins","crashpad","uninstall","helper","redist","squirrel",
+            "runtimebroker","msedgewebview2","shellexperiencehost","dllhost","conhost",
+            "backgroundtaskhost","svchost","searchhost","卸载","安装程序","reporter","systemsettings"
+        };
+
+        public void Add(string name,string file,Source source)
+        {
+            if (String.IsNullOrWhiteSpace(name)) return;
+            name=name.Trim();
+            if (name.EndsWith(".exe",StringComparison.OrdinalIgnoreCase))name=name.Substring(0,name.Length-4);
+            if (name.Length==0||name.Length>120||name.Any(Char.IsControl)||name.Contains("://"))return;
+            string key=Choices.Key(name);
+            if (key.Length==0 || skip.Any(x=>key.StartsWith(x)||key.EndsWith(x)))return;
+            string path=IconStore.Local(file)?file:"";
+            if (String.Equals(path,typeof(Catalog).Assembly.Location,StringComparison.OrdinalIgnoreCase))return;
+            int rank=source==Source.Open?0:source==Source.Background?1:source==Source.Startup?2:source==Source.Menu?3:4;
+            var current=items.FirstOrDefault(x=>Choices.Key(x.Name)==key||
+                (path!=""&&String.Equals(x.File,path,StringComparison.OrdinalIgnoreCase)));
+            if (current==null)items.Add(new Suggestion{Name=name,File=path,Sources=source,Rank=rank});
+            else
+            {
+                if (source==Source.Menu || (rank<current.Rank && (current.Sources&Source.Menu)==0))current.Name=name;
+                if (current.File=="")current.File=path;
+                current.Rank=Math.Min(rank,current.Rank);
+                current.Sources|=source;
+            }
+        }
+
+        void Processes(CancellationToken cancel)
+        {
+            int session=Process.GetCurrentProcess().SessionId;
+            var seen=new Dictionary<string,Source>(StringComparer.OrdinalIgnoreCase);
+            foreach(var p in Process.GetProcesses())using(p)try
+            {
+                if(cancel.IsCancellationRequested||p.SessionId!=session)continue;
+                string f=p.MainModule.FileName;
+                if(!IconStore.Local(f))continue;
+                bool open=p.MainWindowHandle!=IntPtr.Zero;
+                if(!open && (f.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.Windows)+"\\",StringComparison.OrdinalIgnoreCase)
+                    ||p.ProcessName.EndsWith("service",StringComparison.OrdinalIgnoreCase)))continue;
+                Source prior;if(seen.TryGetValue(f,out prior)&&(!open||prior==Source.Open))continue;
+                seen[f]=open?Source.Open:Source.Background;
+                string name=p.ProcessName;
+                try
+                {
+                    var product=FileVersionInfo.GetVersionInfo(f).ProductName;
+                    if (!String.IsNullOrWhiteSpace(product)&&product.Length<70&&
+                        product.IndexOf("Windows",StringComparison.OrdinalIgnoreCase)<0)name=product;
+                }catch{}
+                Add(name,f,seen[f]);
+            }catch{}
+        }
+
+        void Menu(CancellationToken cancel)
+        {
+            dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+            try
+            {
+                foreach(var id in new[]{Environment.SpecialFolder.Programs,Environment.SpecialFolder.CommonPrograms})
+                {
+                    string root=Environment.GetFolderPath(id);
+                    if(!Directory.Exists(root))continue;
+                    var dirs=new Stack<string>();dirs.Push(root);
+                    while(dirs.Count!=0 && !cancel.IsCancellationRequested)
+                    {
+                        var folder=dirs.Pop();
+                        bool login=String.Equals(folder,Environment.GetFolderPath(Environment.SpecialFolder.Startup),StringComparison.OrdinalIgnoreCase)
+                             || String.Equals(folder,Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup),StringComparison.OrdinalIgnoreCase);
+                        try{
+                            foreach(var d in new DirectoryInfo(folder).GetDirectories())
+                                if((d.Attributes&FileAttributes.ReparsePoint)==0)dirs.Push(d.FullName);
+                            foreach(var f in Directory.GetFiles(folder,"*.lnk"))
+                            {
+                                if(cancel.IsCancellationRequested)return;
+                                try {
+                                    dynamic link=shell.CreateShortcut(f);
+                                    string target=link.TargetPath;
+                                    Marshal.FinalReleaseComObject(link);
+                                    string label=Path.GetFileNameWithoutExtension(f);
+                                    if(!IconStore.Local(target))continue;
+                                    string bin=Path.GetFileNameWithoutExtension(target).ToLowerInvariant();
+                                    if(new[]{"cmd","rundll32","msiexec","wscript","powershell","explorer","pwsh"}.Contains(bin)||bin.StartsWith("unins"))continue;
+                                    Add(label,target,Source.Menu);
+                                    if(login)Add(label,target,Source.Startup);
+                                }catch{}
+                            }
+                        }catch{}
+                    }
+                }
+            }finally{Marshal.FinalReleaseComObject(shell);}
+        }
+
+        void Installed(CancellationToken cancel)
+        {
+            dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+            try{
+                dynamic folder=shell.NameSpace("shell:AppsFolder");
+                foreach(dynamic entry in folder.Items())
+                {
+                    if(cancel.IsCancellationRequested)return;
+                    try {Add((string)entry.Name,(string)entry.Path,Source.Installed);}catch{}
+                }
+            }finally{Marshal.FinalReleaseComObject(shell);}
+        }
+
+        void LoginApps(CancellationToken cancel)
+        {
+            using(var query=new ManagementObjectSearcher("SELECT Name,Command FROM Win32_StartupCommand"))
+            {
+                query.Options.Timeout=TimeSpan.FromSeconds(4);
+                using(var results=query.Get())foreach(ManagementObject row in results)
+                {
+                    if(cancel.IsCancellationRequested)return;
+                    var cmd=Environment.ExpandEnvironmentVariables(Convert.ToString(row["Command"])).TrimStart().TrimStart('"');
+                    int end=cmd.IndexOf(".exe",StringComparison.OrdinalIgnoreCase);
+                    if(end<0)continue;
+                    string path=cmd.Substring(0,end+4);
+                    if(IconStore.Local(path))Add(Convert.ToString(row["Name"]),path,Source.Startup);
                 }
             }
-        }catch{err.Add("进程关联");}
+        }
+
+        // Inspect only logon triggers and executable names. No task registration or edits.
+        void LoginTasks(CancellationToken cancel)
+        {
+            dynamic service=Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service"));
+            try{
+                service.Connect();
+                ReadFolder(service.GetFolder("\\"),cancel,0);
+            }finally{Marshal.FinalReleaseComObject(service);}
+        }
+        void ReadFolder(object folder,CancellationToken cancel,int depth)
+        {
+            if(depth>10||cancel.IsCancellationRequested)return;
+            dynamic f=folder;
+            foreach(dynamic t in f.GetTasks(0))try{
+                if(cancel.IsCancellationRequested)return;
+                dynamic def=t.Definition;
+                bool logon=false;
+                foreach(dynamic trig in def.Triggers)if((int)trig.Type==9)logon=true;
+                if(!logon||def.Actions.Count!=1||(int)def.Actions.Item(1).Type!=0)continue;
+                string file=Environment.ExpandEnvironmentVariables((string)def.Actions.Item(1).Path??"").Trim('"');
+                if(IconStore.Local(file)&&!file.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.Windows)+"\\",StringComparison.OrdinalIgnoreCase))
+                    Add(Path.GetFileNameWithoutExtension(file),file,Source.Startup);
+            }catch{}
+            foreach(dynamic sub in f.GetFolders(0))try{
+                if(!String.Equals((string)sub.Name,"Microsoft",StringComparison.OrdinalIgnoreCase))
+                    ReadFolder((object)sub,cancel,depth+1);
+            }catch{}
+        }
+
+        public void Collect(CancellationToken cancel)
+        {
+            var stages=new Dictionary<string,Action<CancellationToken>>{
+                {"运行中",Processes},{"开始菜单",Menu},{"已安装",Installed},
+                {"登录应用",LoginApps},{"登录任务",LoginTasks}
+            };
+            foreach(var item in stages)
+            {
+                if(cancel.IsCancellationRequested)return;
+                try{item.Value(cancel);}catch{missed.Add(item.Key);}
+            }
+        }
     }
- }
 }

@@ -1,10 +1,10 @@
-﻿param([switch]$TestBuild)
+﻿param([switch]$TestBuild, [switch]$RebuildIcon)
 $ErrorActionPreference='Stop'
 $fw=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $directory=Split-Path -Parent $PSScriptRoot
 $out=Join-Path $directory '开机自启管理.exe'
 $icon=Join-Path $PSScriptRoot 'Launch.ico'
-if(!(Test-Path -LiteralPath $icon)){
+if($RebuildIcon -or !(Test-Path -LiteralPath $icon)){
     Add-Type -AssemblyName System.Drawing
     $blocks=@()
     foreach($sz in 16,24,32,48,64,128,256){
@@ -24,12 +24,11 @@ if(!(Test-Path -LiteralPath $icon)){
         $pen.StartCap='Round'
         $pen.EndCap='Round'
         $pen.LineJoin='Round'
-        $g.DrawLine($pen,16,19,29,19)
-        $g.DrawLine($pen,16,32,24,32)
-        $g.DrawLine($pen,16,45,29,45)
-        $tri=[Drawing.PointF[]]@([Drawing.PointF]::new(36,20),[Drawing.PointF]::new(52,32),[Drawing.PointF]::new(36,44))
-        $g.FillPolygon([Drawing.Brushes]::White,$tri)
-        $g.DrawPolygon([Drawing.Pen]::new([Drawing.Color]::White,1),$tri)
+        foreach($y in 18,32,46){
+            $g.DrawLine($pen,13,$y,17,($y+4))
+            $g.DrawLine($pen,17,($y+4),24,($y-4))
+            $g.DrawLine($pen,33,$y,51,$y)
+        }
         $mem=[IO.MemoryStream]::new()
         $bmp.Save($mem,[Drawing.Imaging.ImageFormat]::Png)
         $blocks+=@([pscustomobject]@{Size=$sz;Data=$mem.ToArray()})
@@ -47,10 +46,10 @@ if(!(Test-Path -LiteralPath $icon)){
        foreach($b in $blocks){$bw.Write([byte[]]$b.Data)}
     }finally{$bw.Dispose()}
 }
-$flags=@('/nologo','/optimize+','/platform:x64','/codepage:65001',"/win32icon:$icon","/resource:$PSScriptRoot\Theme.xaml,Theme.xaml",'/r:System.Web.Extensions.dll','/r:Microsoft.CSharp.dll','/r:System.Security.dll','/r:System.ServiceProcess.dll','/r:System.Management.dll','/r:System.Drawing.dll','/r:System.Windows.Forms.dll','/r:System.Xaml.dll',"/r:$fw\WPF\WindowsBase.dll","/r:$fw\WPF\PresentationCore.dll","/r:$fw\WPF\PresentationFramework.dll")
-$files=@("$PSScriptRoot\Core.cs","$PSScriptRoot\Desktop.cs","$PSScriptRoot\Queue.cs","$PSScriptRoot\Catalog.cs")
+$flags=@('/nologo','/optimize+','/platform:x64','/codepage:65001',"/win32icon:$icon","/resource:$PSScriptRoot\Theme.xaml,Theme.xaml",'/r:System.Web.Extensions.dll','/r:Microsoft.CSharp.dll','/r:System.Security.dll','/r:System.Management.dll','/r:System.Drawing.dll','/r:System.Xaml.dll',"/r:$fw\WPF\WindowsBase.dll","/r:$fw\WPF\PresentationCore.dll","/r:$fw\WPF\PresentationFramework.dll")
+$files=@("$PSScriptRoot\Core.cs","$PSScriptRoot\Desktop.cs","$PSScriptRoot\Queue.cs","$PSScriptRoot\Catalog.cs","$PSScriptRoot\Picker.cs")
 if($TestBuild){
-    $out=Join-Path $PSScriptRoot 'QueueTests.exe'
+    $out=Join-Path $PSScriptRoot 'EditorTests.exe'
     $flags+=@('/target:exe','/main:Morning.Tests')
     $files+="$PSScriptRoot\Tests.cs"
 }else{$flags+='/target:winexe'}
